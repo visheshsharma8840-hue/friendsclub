@@ -10,9 +10,9 @@ When you use **Local Mode** (without connecting a backend), **no data leaves you
 
 When you use **Cloud Mode** (after verifying your Codeforces handle), we process only the minimum data needed for the extension to function:
 
-- **Your verified Codeforces handle** (normalized to lowercase).
+- **Your verified Codeforces handle** (normalized to lowercase — treated as an online account identifier).
 - **A SHA-256 hash of your session token** (stored on the server so we can authenticate your requests; the plaintext token is never stored in our database).
-- **Friend handles you explicitly choose to sync** when you click **Sync Friends Now** on `https://codeforces.com/friends` (and, only after you have explicitly synced/consented at least once, subsequent clicks on Codeforces' native yellow friend star icon). We display this notice before syncing:
+- **Friend handles read from Codeforces pages (`websiteContent`)** when you explicitly click **Sync Friends Now** on `https://codeforces.com/friends` (and, only after you have explicitly synced/consented at least once, subsequent clicks on Codeforces' native yellow friend star icon). We display this notice before syncing:
   > *"Your Codeforces friends list will be uploaded so those users can see you added them if they verify their account."*
 - **Short-lived verification challenges** (hashed code and expiry timestamp, deleted immediately after verification or expiration).
 - **Temporary rate-limit counters** (IP address or handle bucket + request count, used solely to prevent abuse and cleaned up automatically).
@@ -20,7 +20,7 @@ When you use **Cloud Mode** (after verifying your Codeforces handle), we process
 We do **not**:
 - Scrape your Codeforces friends list silently in the background.
 - Collect passwords or Codeforces cookies.
-- Collect emails or private personal information.
+- Collect emails, real names, addresses, or other private offline personal information.
 - Collect general browsing history or pages outside `codeforces.com/profile/*` and `codeforces.com/friends*`.
 - Include analytics, telemetry, advertising IDs, or tracking scripts.
 

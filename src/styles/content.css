@@ -85,14 +85,21 @@
 }
 
 .cfg-see-who-btn:hover {
-  background-color: rgba(88, 166, 255, 0.14);
+  background-color: #161b22;
   border-color: #58a6ff;
+  color: #79c0ff;
 }
 
 .cfg-see-who-btn[aria-expanded="true"] {
-  background-color: rgba(88, 166, 255, 0.2);
+  background-color: #1f6feb;
   border-color: #58a6ff;
-  color: #e6edf3;
+  color: #ffffff;
+}
+
+.cfg-see-who-btn[aria-expanded="true"]:hover {
+  background-color: #388bfd;
+  border-color: #79c0ff;
+  color: #ffffff;
 }
 
 .cfg-see-who-btn:focus-visible {

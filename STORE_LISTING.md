@@ -44,12 +44,18 @@ Used exclusively by the background script to communicate with the extension's Su
 Declared in `manifests/manifest.firefox.json`:
 ```json
 "data_collection_permissions": {
-  "required": ["authenticationInfo"]
+  "required": [
+    "authenticationInfo",
+    "personallyIdentifyingInfo",
+    "websiteContent"
+  ]
 }
 ```
-- The extension transmits an opaque authentication token (`Authorization: Bearer cfg_...`) and user-initiated Codeforces handles (verification handle and friends explicitly synced by the user) over HTTPS to Supabase Edge Functions.
+- `authenticationInfo`: opaque Bearer session token (`Authorization: Bearer cfg_...`) used to authenticate requests (stored only as a SHA-256 hash on the server).
+- `personallyIdentifyingInfo`: the user's Codeforces handle (online identifier) and temporary IP rate-limit bucket used solely for abuse prevention.
+- `websiteContent`: friend handles read from the Codeforces `/friends` table DOM (and profile handle on native star clicks after consent) when the user explicitly clicks **Sync Friends Now**.
 - Before syncing, both the popup and the `/friends` banner display: *"Your Codeforces friends list will be uploaded so those users can see you added them if they verify their account."*
-- No passwords, cookies, browsing history, or analytics are collected.
+- No passwords, cookies, emails, real names, browsing history, or analytics are collected.
 
 ## Source Code & Build Reproducibility (AMO Requirement)
 

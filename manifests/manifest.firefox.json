@@ -12,10 +12,12 @@
   "browser_specific_settings": {
     "gecko": {
       "id": "codeforces-friend-graph@cf-friend-graph.app",
-      "strict_min_version": "140.0",
+      "strict_min_version": "142.0",
       "data_collection_permissions": {
         "required": [
-          "authenticationInfo"
+          "authenticationInfo",
+          "personallyIdentifyingInfo",
+          "websiteContent"
         ]
       }
     }

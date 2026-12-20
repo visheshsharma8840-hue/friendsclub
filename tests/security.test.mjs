@@ -390,7 +390,15 @@ test("cross-browser manifests have minimal permissions and valid browser-specifi
   assert.deepEqual(ff.permissions, ["storage"]);
   assert.deepEqual(ch.permissions, ["storage"]);
   assert.ok(ff.browser_specific_settings?.gecko?.id);
-  assert.ok(Array.isArray(ff.browser_specific_settings?.gecko?.data_collection_permissions?.required));
+  assert.deepEqual(ff.browser_specific_settings?.gecko?.data_collection_permissions?.required, [
+    "authenticationInfo",
+    "personallyIdentifyingInfo",
+    "websiteContent",
+  ]);
+  assert.equal(
+    ff.browser_specific_settings?.gecko?.data_collection_permissions?.required.includes("none"),
+    false
+  );
   assert.ok(Array.isArray(ff.background?.scripts));
   assert.equal(ff.background?.service_worker, undefined);
   assert.equal(ch.background?.service_worker, "background.js");
