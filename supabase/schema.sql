@@ -191,3 +191,12 @@ REVOKE ALL ON TABLE public.users FROM anon, authenticated;
 REVOKE ALL ON TABLE public.friendships FROM anon, authenticated;
 REVOKE ALL ON TABLE public.verification_challenges FROM anon, authenticated;
 REVOKE ALL ON TABLE public.rate_limits FROM anon, authenticated;
+GRANT USAGE ON SCHEMA public TO service_role;
+GRANT ALL ON TABLE
+  public.users,
+  public.friendships,
+  public.verification_challenges,
+  public.rate_limits
+TO service_role;
+GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA public TO service_role;
+GRANT EXECUTE ON ALL FUNCTIONS IN SCHEMA public TO service_role;
