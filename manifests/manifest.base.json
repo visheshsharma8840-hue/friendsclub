@@ -1,0 +1,51 @@
+{
+  "manifest_version": 3,
+  "name": "Codeforces Friend Graph",
+  "short_name": "CF Friend Graph",
+  "version": "1.0.0",
+  "description": "Explicitly sync your Codeforces friends list and privately see who has added you on your own profile. Owner-only privacy enforced by the server.",
+  "icons": {
+    "16": "icons/icon-16.png",
+    "32": "icons/icon-32.png",
+    "48": "icons/icon-48.png",
+    "96": "icons/icon-96.png",
+    "128": "icons/icon-128.png"
+  },
+  "permissions": [
+    "storage"
+  ],
+  "host_permissions": [
+    "https://*.supabase.co/*"
+  ],
+  "action": {
+    "default_title": "Codeforces Friend Graph",
+    "default_popup": "popup/popup.html",
+    "default_icon": {
+      "16": "icons/icon-16.png",
+      "32": "icons/icon-32.png",
+      "48": "icons/icon-48.png"
+    }
+  },
+  "content_scripts": [
+    {
+      "matches": [
+        "https://codeforces.com/profile/*",
+        "https://www.codeforces.com/profile/*",
+        "https://codeforces.com/friends*",
+        "https://www.codeforces.com/friends*"
+      ],
+      "js": [
+        "lib/browser-api.js",
+        "lib/utils.js",
+        "content.js"
+      ],
+      "css": [
+        "styles/content.css"
+      ],
+      "run_at": "document_idle"
+    }
+  ],
+  "content_security_policy": {
+    "extension_pages": "script-src 'self'; object-src 'self';"
+  }
+}

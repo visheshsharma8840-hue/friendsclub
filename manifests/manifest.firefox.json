@@ -1,0 +1,23 @@
+{
+  "background": {
+    "scripts": [
+      "lib/browser-api.js",
+      "lib/config.js",
+      "lib/utils.js",
+      "lib/storage.js",
+      "lib/api.js",
+      "background.js"
+    ]
+  },
+  "browser_specific_settings": {
+    "gecko": {
+      "id": "codeforces-friend-graph@cf-friend-graph.app",
+      "strict_min_version": "140.0",
+      "data_collection_permissions": {
+        "required": [
+          "authenticationInfo"
+        ]
+      }
+    }
+  }
+}

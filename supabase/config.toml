@@ -1,0 +1,29 @@
+# Supabase CLI configuration for Codeforces Friend Graph.
+#
+# All Edge Functions validate our custom Codeforces Bearer session tokens
+# internally (see supabase/functions/_shared/auth.ts), so Supabase's built-in
+# JWT gateway check is disabled (`verify_jwt = false`).
+
+[functions.verify-start]
+verify_jwt = false
+
+[functions.verify-finish]
+verify_jwt = false
+
+[functions.logout]
+verify_jwt = false
+
+[functions.friend-add]
+verify_jwt = false
+
+[functions.friend-remove]
+verify_jwt = false
+
+[functions.friends-sync]
+verify_jwt = false
+
+[functions.my-friends]
+verify_jwt = false
+
+[functions.my-incoming-friends]
+verify_jwt = false
