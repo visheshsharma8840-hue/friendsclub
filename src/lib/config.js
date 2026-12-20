@@ -1,5 +1,5 @@
 /**
- * Public configuration for Codeforces Friend Graph.
+ * Public configuration for Friend'sClub.
  *
  * SECURITY NOTE:
  * Only put PUBLIC values here (your Supabase Project URL and public anon key).

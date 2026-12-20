@@ -198,7 +198,7 @@
 
   function renderVerifyPrompt(root, cloudConfigured) {
     const guideText = cloudConfigured
-      ? "Click the Codeforces Friend Graph icon in your browser toolbar and verify your handle to view who added you."
+      ? "Click the Friend'sClub icon in your browser toolbar and verify your handle to view who added you."
       : "Configure Supabase in src/lib/config.js, then open the extension popup to verify your Codeforces account.";
 
     const guideMsg = utils.createEl("div", {
@@ -213,7 +213,7 @@
       on: {
         click: () => {
           guideMsg.textContent = guideText;
-          showToast("Open the CF Friend Graph popup in your toolbar to verify.", "info");
+          showToast("Open the Friend'sClub popup in your toolbar to verify.", "info");
         },
       },
     });
@@ -410,8 +410,8 @@
             if (res && res.ok) {
               showToast(
                 messageType === "ADD_FRIEND"
-                  ? `Synced ${state.profileHandle} to CF Friend Graph.`
-                  : `Removed ${state.profileHandle} from CF Friend Graph.`,
+                  ? `Synced ${state.profileHandle} to Friend'sClub.`
+                  : `Removed ${state.profileHandle} from Friend'sClub.`,
                 "success"
               );
             }
@@ -604,12 +604,12 @@
       {
         id: SYNC_BANNER_ID,
         className: "cfg-sync-banner",
-        attrs: { "aria-label": "Codeforces Friend Graph sync" },
+        attrs: { "aria-label": "Friend'sClub sync" },
       },
       [
         utils.createEl("div", { className: "cfg-sync-copy" }, [
           utils.createEl("div", { className: "cfg-sync-title-row" }, [
-            utils.createEl("h3", { className: "cfg-sync-title", text: "Codeforces Friend Graph" }),
+            utils.createEl("h3", { className: "cfg-sync-title", text: "Friend'sClub" }),
             utils.createEl("span", { className: "cfg-mode-tag", text: modeLabel }),
           ]),
           utils.createEl("p", {

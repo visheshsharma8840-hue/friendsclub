@@ -1,5 +1,5 @@
 /**
- * Cross-browser build script for Codeforces Friend Graph.
+ * Cross-browser build script for Friend'sClub.
  *
  * Usage:
  *   node scripts/build.mjs firefox

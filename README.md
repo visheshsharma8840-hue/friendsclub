@@ -1,4 +1,4 @@
-# Codeforces Friend Graph
+# Friend'sClub
 
 A cross-browser **Manifest V3** web extension (**Firefox first**, **Chrome compatible**) that lets you explicitly sync your real Codeforces `/friends` list and **privately see who has added you** right next to `Friend of: N users` on your own profile.
 

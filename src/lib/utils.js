@@ -1,5 +1,5 @@
 /**
- * Shared utility helpers for Codeforces Friend Graph.
+ * Shared utility helpers for Friend'sClub.
  * Pure, dependency-free functions used by content scripts, background, and popup.
  */
 (function () {

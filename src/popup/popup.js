@@ -1,5 +1,5 @@
 /**
- * Popup script for Codeforces Friend Graph.
+ * Popup script for Friend'sClub.
  *
  * Uses safe DOM rendering (textContent + createEl) everywhere and communicates
  * with background.js via the cross-browser CFG_BROWSER shim.

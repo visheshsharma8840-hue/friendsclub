@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
-  "name": "Codeforces Friend Graph",
-  "short_name": "CF Friend Graph",
+  "name": "Friend'sClub",
+  "short_name": "Friend'sClub",
   "version": "1.0.0",
   "description": "Explicitly sync your Codeforces friends list and privately see who has added you on your own profile. Owner-only privacy enforced by the server.",
   "icons": {
@@ -18,7 +18,7 @@
     "https://*.supabase.co/*"
   ],
   "action": {
-    "default_title": "Codeforces Friend Graph",
+    "default_title": "Friend'sClub",
     "default_popup": "popup/popup.html",
     "default_icon": {
       "16": "icons/icon-16.png",

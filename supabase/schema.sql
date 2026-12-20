@@ -1,5 +1,5 @@
 -- =============================================================================
--- Codeforces Friend Graph — Supabase PostgreSQL Schema
+-- Friend'sClub — Supabase PostgreSQL Schema
 --
 -- How to apply:
 --   1. Open your Supabase project -> SQL Editor -> New query

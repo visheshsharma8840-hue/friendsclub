@@ -1,8 +1,8 @@
-# Privacy Policy — Codeforces Friend Graph
+# Privacy Policy — Friend'sClub
 
 **Effective Date:** December 20, 2026
 
-Codeforces Friend Graph is a cross-browser extension for Codeforces that lets you explicitly sync your real Codeforces `/friends` list and privately see who has added you on your own profile page.
+Friend'sClub is a cross-browser extension for Codeforces that lets you explicitly sync your real Codeforces `/friends` list and privately see who has added you on your own profile page.
 
 ## 1. Data We Collect
 
@@ -26,7 +26,7 @@ We do **not**:
 
 ## 2. Mandatory Incoming Friend Privacy
 
-A core design rule of Codeforces Friend Graph is **owner-only visibility**:
+A core design rule of Friend'sClub is **owner-only visibility**:
 
 - Your incoming friend list (*"People who added you"*) can only be retrieved by authenticating with your verified session token (`verified_at IS NOT NULL`).
 - Other users **cannot** view your incoming friend list by visiting your profile or changing request parameters.

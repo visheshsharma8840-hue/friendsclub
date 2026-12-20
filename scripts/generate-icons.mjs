@@ -1,5 +1,5 @@
 /**
- * Zero-dependency PNG icon generator for Codeforces Friend Graph.
+ * Zero-dependency PNG icon generator for Friend'sClub.
  * Renders anti-aliased RGBA PNG icons at 16, 32, 48, 96, and 128 px
  * into src/icons/.
  */

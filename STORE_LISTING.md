@@ -1,10 +1,10 @@
 # Store Listing & Reviewer Guide (Firefox AMO & Chrome Web Store)
 
-This document contains ready-to-paste copy and justifications for publishing **Codeforces Friend Graph** on **Mozilla Add-ons (AMO)** first and the **Chrome Web Store (CWS)** afterward.
+This document contains ready-to-paste copy and justifications for publishing **Friend'sClub** on **Mozilla Add-ons (AMO)** first and the **Chrome Web Store (CWS)** afterward.
 
 ## Extension Summary
 
-- **Name:** Codeforces Friend Graph
+- **Name:** Friend'sClub
 - **Short Summary (≤ 132 chars):**
   Explicitly sync your Codeforces friends list and privately see who added you on your own profile. Owner-only server-side privacy.
 - **Category:** Productivity / Developer Tools / Social
@@ -12,7 +12,7 @@ This document contains ready-to-paste copy and justifications for publishing **C
 
 ## Full Store Description
 
-Codeforces Friend Graph brings a private, owner-only friend graph to Codeforces while keeping Codeforces' native yellow star workflow intact.
+Friend'sClub brings a private, owner-only friend graph to Codeforces while keeping Codeforces' native yellow star workflow intact.
 
 ### Features
 - **Explicit `/friends` Sync (No Silent Scraping):** Click **Sync my CF Friends** in the popup to open `codeforces.com/friends`, review the clear one-line consent notice, and click **Sync Friends Now** to upload your friends list atomically (including paginated pages).

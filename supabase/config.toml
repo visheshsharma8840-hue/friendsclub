@@ -1,4 +1,4 @@
-# Supabase CLI configuration for Codeforces Friend Graph.
+# Supabase CLI configuration for Friend'sClub.
 #
 # All Edge Functions validate our custom Codeforces Bearer session tokens
 # internally (see supabase/functions/_shared/auth.ts), so Supabase's built-in

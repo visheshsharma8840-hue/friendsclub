@@ -1,5 +1,5 @@
 /**
- * Background script for Codeforces Friend Graph.
+ * Background script for Friend'sClub.
  *
  * Cross-browser loading:
  * - Firefox MV3 loads the helper scripts listed in manifest.firefox.json
