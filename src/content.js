@@ -1,20 +1,16 @@
 /**
- * Content script for Codeforces profile pages and /friends pages.
+ * Content script for Codeforces profile pages and /friends pages (v1.1.0).
  *
- * Responsibilities:
- * 1. On /profile/<handle>:
- *    - Never inject a custom Add/Remove Friend button.
- *    - Detect logged-in Codeforces handle from top-right header (UI hint only).
- *    - On the user's OWN profile, inject a compact "See who" toggle next to
- *      "Friend of: N users" to show/hide the private "People who added you" panel.
- *    - On someone ELSE'S profile, never show the incoming panel; optionally
- *      attach a lightweight listener to Codeforces' native yellow star icon only
- *      after the user has explicitly synced/consented and verified their account.
- * 2. On /friends*:
- *    - Never scrape silently in the background.
- *    - Inject a clear consent banner with a "Sync Friends Now" button that
- *      explicitly reads handles (including pagination) when clicked.
- * 3. Use safe DOM creation (textContent / createEl only, zero innerHTML).
+ * Security & reliability invariants:
+ * - Uses safe DOM APIs only (createEl and textContent).
+ * - Never scrapes /friends silently; requires explicit click & consent.
+ * - Verifies logged-in Codeforces header handle matches verified session handle
+ *   before showing incoming panel or uploading /friends (UI guard; server auth
+ *   remains sole authority).
+ * - Aborts sync if pagination is incomplete/failed or has ellipsis ("...").
+ * - Uses monotonic request IDs so closing/reopening "See who" never stalls.
+ * - Inserts panel OUTSIDE <ul>/<ol> lists for valid HTML.
+ * - Checks event.isTrusted & live account state on native star clicks.
  */
 (function () {
   "use strict";
@@ -26,12 +22,18 @@
   const PANEL_ROOT_ID = "cfg-incoming-panel-root";
   const SYNC_BANNER_ID = "cfg-sync-banner-root";
   const TOAST_ROOT_ID = "cfg-toast-root";
+  const MAX_INIT_RETRIES = 3;
 
   let currentProfileHandle = null;
   let currentFriendOfCount = null;
   let panelOpen = false;
-  let loadingIncoming = false;
+  let incomingRequestSeq = 0;
+  let initRetryCount = 0;
   let initialized = false;
+  let pendingEmptySyncConfirm = false;
+
+  // Dynamic context checked inside native star click handlers (never stale closure!).
+  let activeStarContext = null;
 
   function showToast(message, variant = "info") {
     let container = document.getElementById(TOAST_ROOT_ID);
@@ -70,6 +72,7 @@
   }
 
   function removeProfileUi() {
+    incomingRequestSeq += 1; // Cancel any in-flight render
     removeElementById(SEE_WHO_BTN_ID);
     removeElementById(PANEL_ROOT_ID);
     panelOpen = false;
@@ -96,9 +99,15 @@
     });
 
     if (friendOfItem && friendOfItem.element && friendOfItem.element.parentElement) {
-      // Insert directly underneath "Friend of: N users".
+      const parent = friendOfItem.element.parentElement;
+      const parentTag = (parent.tagName || "").toUpperCase();
+      // Never insert a <section> directly inside a <ul> or <ol>; insert after the list.
+      if (parentTag === "UL" || parentTag === "OL") {
+        parent.insertAdjacentElement("afterend", root);
+        return root;
+      }
       const next = friendOfItem.element.nextElementSibling;
-      friendOfItem.element.parentElement.insertBefore(root, next);
+      parent.insertBefore(root, next);
       return root;
     }
 
@@ -309,11 +318,10 @@
   }
 
   async function loadIncomingPanel(friendOfItem, force = false) {
-    if (loadingIncoming) return;
+    const reqId = ++incomingRequestSeq;
     const root = ensureIncomingPanelRoot(friendOfItem);
     if (!root) return;
 
-    loadingIncoming = true;
     renderIncomingLoading(root);
 
     try {
@@ -322,28 +330,35 @@
         force,
       });
 
+      // Discard stale response if user closed or reopened panel while loading.
+      if (reqId !== incomingRequestSeq || !panelOpen) return;
+
+      const currentRoot = document.getElementById(PANEL_ROOT_ID);
+      if (!currentRoot) return;
+
       if (!result || !result.ok) {
         if (result && result.code === "UNAUTHORIZED") {
-          renderVerifyPrompt(root, true);
+          renderVerifyPrompt(currentRoot, true);
           return;
         }
         renderIncomingError(
-          root,
+          currentRoot,
           (result && result.error) || "Failed to load incoming friends.",
           () => loadIncomingPanel(friendOfItem, true)
         );
         return;
       }
 
-      renderIncomingResult(root, result, () => loadIncomingPanel(friendOfItem, true));
+      renderIncomingResult(currentRoot, result, () => loadIncomingPanel(friendOfItem, true));
     } catch (err) {
+      if (reqId !== incomingRequestSeq || !panelOpen) return;
+      const currentRoot = document.getElementById(PANEL_ROOT_ID);
+      if (!currentRoot) return;
       renderIncomingError(
-        root,
+        currentRoot,
         err.message || "Network error loading incoming friends.",
         () => loadIncomingPanel(friendOfItem, true)
       );
-    } finally {
-      loadingIncoming = false;
     }
   }
 
@@ -370,12 +385,12 @@
       parentTarget.appendChild(btn);
     }
 
-    // Store latest state handler via onclick so re-renders never stack listeners.
     btn.onclick = async () => {
       panelOpen = !panelOpen;
       updateSeeWhoButtonState();
 
       if (!panelOpen) {
+        incomingRequestSeq += 1;
         removeElementById(PANEL_ROOT_ID);
         return;
       }
@@ -394,12 +409,27 @@
   }
 
   /**
-   * Optional enhancement: after a verified user has explicitly synced/consented
-   * at least once, mirror clicks on Codeforces' native yellow friend star icon
-   * to the backend so subsequent adds/removes stay up to date automatically.
+   * Optional enhancement: mirrors trusted clicks on Codeforces' native star
+   * icon ONLY when the user is verified, has explicitly consented via a Cloud
+   * Mode /friends sync, AND is logged into the matching Codeforces account.
    */
-  function attachNativeStarSync(state) {
-    if (state.mode !== "cloud" || !state.hasSyncedConsent || state.isSelf) return;
+  function syncNativeStarContext(state, headerHandle) {
+    if (
+      state.mode === "cloud" &&
+      state.hasSyncedConsent &&
+      !state.isSelf &&
+      headerHandle &&
+      state.verifiedHandle &&
+      headerHandle === state.verifiedHandle
+    ) {
+      activeStarContext = {
+        profileHandle: state.profileHandle,
+        verifiedHandle: state.verifiedHandle,
+      };
+    } else {
+      activeStarContext = null;
+      return;
+    }
 
     const stars = document.querySelectorAll(
       ".userbox .addFriend, .userbox .removeFriend, .userbox img.addFriend, .userbox img.removeFriend"
@@ -409,22 +439,29 @@
       if (star.dataset && star.dataset.cfgBound === "1") continue;
       if (star.dataset) star.dataset.cfgBound = "1";
 
-      star.addEventListener("click", () => {
+      star.addEventListener("click", (event) => {
+        // Reject synthetic programmatic clicks.
+        if (!event.isTrusted) return;
+        // Re-check live context (never rely on a stale closure after account switch/logout).
+        if (!activeStarContext) return;
+        const liveHeader = utils.extractLoggedInHandle(document);
+        if (!liveHeader || liveHeader !== activeStarContext.verifiedHandle) return;
         if (star.dataset && star.dataset.cfgPending === "1") return;
         if (star.dataset) star.dataset.cfgPending = "1";
 
         const cls = (star.className || "").toLowerCase();
         const isCurrentlyRemove = cls.includes("removefriend");
         const messageType = isCurrentlyRemove ? "REMOVE_FRIEND" : "ADD_FRIEND";
+        const targetHandle = activeStarContext.profileHandle;
 
         browserApi.runtime
-          .sendMessage({ type: messageType, handle: state.profileHandle })
+          .sendMessage({ type: messageType, handle: targetHandle })
           .then((res) => {
             if (res && res.ok) {
               showToast(
                 messageType === "ADD_FRIEND"
-                  ? `Synced ${state.profileHandle} to Friend'sClub.`
-                  : `Removed ${state.profileHandle} from Friend'sClub.`,
+                  ? `Synced ${targetHandle} to Friend'sClub.`
+                  : `Removed ${targetHandle} from Friend'sClub.`,
                 "success"
               );
             }
@@ -453,32 +490,34 @@
         type: "GET_PROFILE_STATE",
         profileHandle: currentProfileHandle,
       });
+      initRetryCount = 0;
     } catch {
-      setTimeout(initProfilePage, 400);
+      if (initRetryCount < MAX_INIT_RETRIES) {
+        initRetryCount += 1;
+        setTimeout(initProfilePage, 400 * initRetryCount);
+      }
       return;
     }
 
     if (!state || !state.ok) return;
 
-    // UI hint only: compare top-right Codeforces header handle to profile handle.
-    // Server-side Bearer token authentication remains the sole authority.
+    // UI hint: compare top-right Codeforces header handle to profile handle.
+    // If logged out of Codeforces entirely (headerHandle === null), hide the private panel.
     const headerHandle = utils.extractLoggedInHandle(document);
-    const isOwnProfileUi =
-      (state.mode === "cloud" && Boolean(state.isSelf)) ||
-      Boolean(headerHandle && headerHandle === currentProfileHandle);
+    const isOwnProfileUi = Boolean(headerHandle && headerHandle === currentProfileHandle);
 
     if (!isOwnProfileUi) {
       removeProfileUi();
-      attachNativeStarSync(state);
+      syncNativeStarContext(state, headerHandle);
       return;
     }
 
+    activeStarContext = null;
     const friendOfItem = utils.findFriendOfListItem(document);
     currentFriendOfCount = friendOfItem ? friendOfItem.count : null;
 
     ensureSeeWhoButton(friendOfItem, state);
 
-    // If the panel was already open when state updated (e.g., after verifying/logging out), refresh it.
     if (panelOpen) {
       const root = ensureIncomingPanelRoot(friendOfItem);
       if (!root) return;
@@ -491,12 +530,23 @@
   }
 
   async function collectAllFriendHandles(onProgress) {
-    const excludeHandle = utils.extractLoggedInHandle(document);
+    const headerHandle = utils.extractLoggedInHandle(document);
     const collected = new Set(
-      utils.extractFriendHandlesFromDocument(document, { excludeHandle })
+      utils.extractFriendHandlesFromDocument(document, { excludeHandle: headerHandle })
     );
 
-    const otherPages = utils.extractFriendsPaginationUrls(document, window.location.href, 20);
+    const pagination = utils.inspectFriendsPagination(document, window.location.href, 20);
+    if (pagination.hasUnparsedEllipsis || pagination.exceededMaxPages) {
+      return {
+        handles: [],
+        headerHandle,
+        totalPagesRead: 1,
+        failedPageCount: 0,
+        incompletePagination: true,
+      };
+    }
+
+    const otherPages = pagination.urls;
     const failedPages = [];
 
     for (let i = 0; i < otherPages.length; i++) {
@@ -512,7 +562,7 @@
         }
         const html = await res.text();
         const parsed = new DOMParser().parseFromString(html, "text/html");
-        const pageHandles = utils.extractFriendHandlesFromDocument(parsed, { excludeHandle });
+        const pageHandles = utils.extractFriendHandlesFromDocument(parsed, { excludeHandle: headerHandle });
         for (const h of pageHandles) collected.add(h);
       } catch {
         failedPages.push(otherPages[i]);
@@ -521,9 +571,10 @@
 
     return {
       handles: [...collected].sort(),
-      excludeHandle,
+      headerHandle,
       totalPagesRead: otherPages.length + 1 - failedPages.length,
       failedPageCount: failedPages.length,
+      incompletePagination: false,
     };
   }
 
@@ -543,10 +594,12 @@
       state = null;
     }
 
-    const modeLabel =
-      state && state.mode === "cloud"
-        ? `Cloud Mode (${state.session ? state.session.handle : "verified"})`
-        : "Local Mode";
+    const isCloud = Boolean(state && state.mode === "cloud");
+    const modeLabel = isCloud
+      ? `Cloud Mode (${state.session ? state.session.handle : "verified"})`
+      : "Local Mode";
+
+    const consentCopy = isCloud ? utils.SYNC_CONSENT_TEXT : utils.LOCAL_SYNC_NOTICE_TEXT;
 
     const statusLine = utils.createEl("p", {
       className: "cfg-sync-status cfg-sync-status-info",
@@ -574,9 +627,28 @@
       statusLine.textContent = "Reading friends from this page...";
 
       try {
+        // Re-read fresh state right before syncing to avoid stale account mismatch.
+        const freshState = await browserApi.runtime.sendMessage({ type: "GET_STATE" });
+        const freshCloud = Boolean(freshState && freshState.mode === "cloud" && freshState.session);
+        const headerHandle = utils.extractLoggedInHandle(document);
+
+        if (freshCloud && (!headerHandle || headerHandle !== freshState.session.handle)) {
+          throw new Error(
+            headerHandle
+              ? `Account mismatch: logged into Codeforces as "${headerHandle}", but verified in Friend'sClub as "${freshState.session.handle}".`
+              : `Please log in to Codeforces as "${freshState.session.handle}" before syncing.`
+          );
+        }
+
         const collected = await collectAllFriendHandles((msg) => {
           statusLine.textContent = msg;
         });
+
+        if (collected.incompletePagination) {
+          throw new Error(
+            "Sync cancelled: this friends list has too many pages (or truncated pagination '...'). Existing synced friends were left unchanged."
+          );
+        }
 
         if (collected.failedPageCount > 0) {
           throw new Error(
@@ -590,12 +662,24 @@
           );
         }
 
-        statusLine.textContent = `Uploading ${collected.handles.length} friend handle(s)...`;
+        const existingCount = freshState && Array.isArray(freshState.friends) ? freshState.friends.length : 0;
+        if (collected.handles.length === 0 && existingCount > 0 && !pendingEmptySyncConfirm) {
+          pendingEmptySyncConfirm = true;
+          statusLine.className = "cfg-sync-status cfg-sync-status-warning";
+          statusLine.textContent = `No friends were found on this page, but you currently have ${existingCount} synced friend(s). Click again to confirm clearing your list.`;
+          syncBtn.textContent = "Confirm Clear (0)";
+          return;
+        }
+        pendingEmptySyncConfirm = false;
+
+        statusLine.textContent = freshCloud
+          ? `Uploading ${collected.handles.length} friend handle(s)...`
+          : `Saving ${collected.handles.length} friend handle(s) locally...`;
 
         const result = await browserApi.runtime.sendMessage({
           type: "SYNC_FRIENDS",
           handles: collected.handles,
-          excludeHandle: collected.excludeHandle,
+          cfHeaderHandle: collected.headerHandle,
         });
 
         if (!result || !result.ok) {
@@ -607,13 +691,16 @@
         statusLine.textContent = `${summary} (${result.mode === "cloud" ? "cloud" : "local"}).`;
         showToast(`Synced ${result.count} Codeforces friend(s)!`, "success");
       } catch (err) {
+        pendingEmptySyncConfirm = false;
         statusLine.className = "cfg-sync-status cfg-sync-status-error";
         statusLine.textContent = err.message || "Could not sync friends.";
         showToast(statusLine.textContent, "error");
       } finally {
         syncing = false;
         syncBtn.disabled = false;
-        syncBtn.textContent = "Sync Friends Now";
+        if (!pendingEmptySyncConfirm) {
+          syncBtn.textContent = "Sync Friends Now";
+        }
       }
     });
 
@@ -632,7 +719,7 @@
           ]),
           utils.createEl("p", {
             className: "cfg-sync-consent",
-            text: utils.SYNC_CONSENT_TEXT,
+            text: consentCopy,
           }),
           statusLine,
         ]),

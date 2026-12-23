@@ -18,6 +18,10 @@
     verifiedView: document.getElementById("verifiedView"),
     verifiedHandleLink: document.getElementById("verifiedHandleLink"),
     logoutBtn: document.getElementById("logoutBtn"),
+    deleteAccountBtn: document.getElementById("deleteAccountBtn"),
+    deleteConfirmBox: document.getElementById("deleteConfirmBox"),
+    confirmDeleteBtn: document.getElementById("confirmDeleteBtn"),
+    cancelDeleteBtn: document.getElementById("cancelDeleteBtn"),
 
     verifyStartView: document.getElementById("verifyStartView"),
     localModeNotice: document.getElementById("localModeNotice"),
@@ -75,8 +79,14 @@
 
   function startCountdown(expiresAt) {
     stopCountdown();
+    const target = typeof expiresAt === "number" ? expiresAt : Date.parse(expiresAt);
+    if (!Number.isFinite(target) || Date.now() >= target) {
+      els.countdownText.textContent = "Expired";
+      showAlert("Verification code expired. Please request a new one.", "error", 0);
+      return;
+    }
     function tick() {
-      const text = utils.formatCountdown(expiresAt);
+      const text = utils.formatCountdown(target);
       els.countdownText.textContent = text ? `Expires in ${text}` : "";
       if (text === "00:00") {
         stopCountdown();
@@ -118,6 +128,7 @@
         attrs: {
           type: "button",
           "aria-label": `Remove ${handle}`,
+          title: "Remove here (re-syncing /friends re-adds friends still starred on Codeforces)",
         },
         on: {
           click: async () => {
@@ -312,10 +323,42 @@
   els.logoutBtn.addEventListener("click", async () => {
     els.logoutBtn.disabled = true;
     els.logoutBtn.textContent = "Logging out...";
-    await send("LOGOUT");
+    const res = await send("LOGOUT");
     els.logoutBtn.disabled = false;
     els.logoutBtn.textContent = "Logout";
-    showAlert("Logged out and session revoked.", "info", 3000);
+    els.deleteConfirmBox.classList.add("hidden");
+    if (res && res.serverRevoked === false) {
+      showAlert(
+        `Logged out locally, but could not revoke your token on the server (${res.warning || "offline"}).`,
+        "error",
+        8000
+      );
+    } else {
+      showAlert("Logged out and revoked this browser's session.", "info", 3000);
+    }
+    await loadState(false);
+  });
+
+  els.deleteAccountBtn.addEventListener("click", () => {
+    els.deleteConfirmBox.classList.remove("hidden");
+  });
+
+  els.cancelDeleteBtn.addEventListener("click", () => {
+    els.deleteConfirmBox.classList.add("hidden");
+  });
+
+  els.confirmDeleteBtn.addEventListener("click", async () => {
+    els.confirmDeleteBtn.disabled = true;
+    els.confirmDeleteBtn.textContent = "Deleting...";
+    const res = await send("DELETE_ACCOUNT");
+    els.confirmDeleteBtn.disabled = false;
+    els.confirmDeleteBtn.textContent = "Yes, Delete";
+    els.deleteConfirmBox.classList.add("hidden");
+    if (!res.ok) {
+      showAlert(res.error || "Could not delete account data.", "error", 7000);
+      return;
+    }
+    showAlert("Your Friend'sClub account and synced data were deleted.", "success", 5000);
     await loadState(false);
   });
 

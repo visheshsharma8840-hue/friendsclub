@@ -1,12 +1,12 @@
 /**
  * Cryptographic helpers using the standard Web Crypto API.
- * - CSPRNG token generation (256-bit entropy)
+ * - CSPRNG session token & challenge secret generation (256-bit entropy)
  * - Human-friendly verification code generation (CFG-XXXX-XXXX)
  * - SHA-256 hashing so plaintext secrets are never stored in PostgreSQL
  * - Constant-time string comparison to reduce timing leaks
  */
 
-const ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"; // Excludes ambiguous 0/O/1/I
+export const CODE_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"; // Excludes ambiguous 0/O/1/I
 
 export function bytesToHex(bytes: Uint8Array): string {
   return Array.from(bytes)
@@ -20,10 +20,16 @@ export function generateSessionToken(): string {
   return `cfg_${bytesToHex(bytes)}`;
 }
 
+export function generateChallengeSecret(): string {
+  const bytes = new Uint8Array(32); // 256 bits of entropy
+  crypto.getRandomValues(bytes);
+  return `chs_${bytesToHex(bytes)}`;
+}
+
 export function generateVerificationCode(): string {
   const bytes = new Uint8Array(8);
   crypto.getRandomValues(bytes);
-  const chars = Array.from(bytes).map((b) => ALPHABET[b % ALPHABET.length]);
+  const chars = Array.from(bytes).map((b) => CODE_ALPHABET[b % CODE_ALPHABET.length]);
   return `CFG-${chars.slice(0, 4).join("")}-${chars.slice(4, 8).join("")}`;
 }
 

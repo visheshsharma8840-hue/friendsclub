@@ -132,6 +132,9 @@
   const SYNC_CONSENT_TEXT =
     "Your Codeforces friends list will be uploaded so those users can see you added them if they verify their account.";
 
+  const LOCAL_SYNC_NOTICE_TEXT =
+    "Local Mode: your Codeforces friends list will be saved only in this browser and will not be uploaded.";
+
   const MAX_SYNC_HANDLES = 1000;
 
   /**
@@ -257,23 +260,36 @@
   }
 
   /**
-   * Extract unique pagination URLs from a Codeforces /friends page (excluding current URL).
+   * Inspect pagination links on a Codeforces /friends page and detect whether
+   * there are hidden pages (ellipsis "...") or more pages than maxPages.
    */
-  function extractFriendsPaginationUrls(doc, currentUrl, maxPages = 20) {
+  function inspectFriendsPagination(doc, currentUrl, maxPages = 20) {
     const root = doc || (typeof document !== "undefined" ? document : null);
-    if (!root || typeof root.querySelectorAll !== "function") return [];
+    if (!root || typeof root.querySelectorAll !== "function") {
+      return { urls: [], hasUnparsedEllipsis: false, exceededMaxPages: false };
+    }
 
     let base;
     try {
       base = new URL(currentUrl);
     } catch {
-      return [];
+      return { urls: [], hasUnparsedEllipsis: false, exceededMaxPages: false };
     }
 
     const currentNormalized = `${base.origin}${base.pathname}${base.search}`;
     const urls = new Set();
-    const links = root.querySelectorAll('.pagination a[href], .page-index a[href]');
+    let exceededMaxPages = false;
+    let hasUnparsedEllipsis = false;
 
+    const containers = root.querySelectorAll(".pagination, .page-index");
+    for (const box of containers) {
+      const text = box.textContent || "";
+      if (text.includes("...") || text.includes("…")) {
+        hasUnparsedEllipsis = true;
+      }
+    }
+
+    const links = root.querySelectorAll('.pagination a[href], .page-index a[href]');
     for (const link of links) {
       const href = link.getAttribute("href") || "";
       if (!href || href.startsWith("#") || href.startsWith("javascript:")) continue;
@@ -287,17 +303,32 @@
       if (!/^\/friends(\/page\/\d+)?\/?$/.test(resolved.pathname)) continue;
       const full = `${resolved.origin}${resolved.pathname}${resolved.search}`;
       if (full !== currentNormalized) {
+        if (urls.size >= maxPages - 1) {
+          exceededMaxPages = true;
+          break;
+        }
         urls.add(full);
       }
-      if (urls.size >= maxPages - 1) break;
     }
 
-    return [...urls];
+    return {
+      urls: [...urls],
+      hasUnparsedEllipsis,
+      exceededMaxPages,
+    };
+  }
+
+  /**
+   * Extract unique pagination URLs from a Codeforces /friends page (excluding current URL).
+   */
+  function extractFriendsPaginationUrls(doc, currentUrl, maxPages = 20) {
+    return inspectFriendsPagination(doc, currentUrl, maxPages).urls;
   }
 
   globalThis.CFG_UTILS = {
     HANDLE_REGEX,
     SYNC_CONSENT_TEXT,
+    LOCAL_SYNC_NOTICE_TEXT,
     MAX_SYNC_HANDLES,
     normalizeHandle,
     isValidHandle,
@@ -308,6 +339,7 @@
     extractLoggedInHandle,
     findFriendOfListItem,
     extractFriendHandlesFromDocument,
+    inspectFriendsPagination,
     extractFriendsPaginationUrls,
     getProfileUrl,
     formatRelativeTime,

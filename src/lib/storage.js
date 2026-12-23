@@ -78,6 +78,7 @@
     if (!meta || typeof meta !== "object") return null;
     return {
       consentedAt: meta.consentedAt || null,
+      cloudConsent: Boolean(meta.cloudConsent),
       lastSyncedAt: meta.lastSyncedAt || null,
       lastSyncedCount: Number.isFinite(meta.lastSyncedCount) ? meta.lastSyncedCount : 0,
       owner: meta.owner ? norm(meta.owner) : null,
@@ -91,7 +92,8 @@
     }
     await getStore().set({
       [KEYS.SYNC_META]: {
-        consentedAt: meta.consentedAt || new Date().toISOString(),
+        consentedAt: meta.cloudConsent ? (meta.consentedAt || new Date().toISOString()) : null,
+        cloudConsent: Boolean(meta.cloudConsent),
         lastSyncedAt: meta.lastSyncedAt || new Date().toISOString(),
         lastSyncedCount: Number.isFinite(meta.lastSyncedCount) ? meta.lastSyncedCount : 0,
         owner: meta.owner ? norm(meta.owner) : null,
@@ -147,10 +149,21 @@
     ]);
   }
 
+  async function clearAllLocalData() {
+    await getStore().remove([
+      KEYS.LOCAL_FRIENDS,
+      KEYS.SESSION,
+      KEYS.PENDING_VERIFICATION,
+      KEYS.FRIENDS_CACHE,
+      KEYS.INCOMING_CACHE,
+      KEYS.SYNC_META,
+    ]);
+  }
+
   async function getPendingVerification() {
     const data = await getStore().get([KEYS.PENDING_VERIFICATION]);
     const pending = data[KEYS.PENDING_VERIFICATION];
-    if (!pending || !pending.code || !pending.handle) return null;
+    if (!pending || !pending.code || !pending.handle || !pending.challengeSecret) return null;
     const expiresMs = Date.parse(pending.expiresAt);
     if (!Number.isFinite(expiresMs) || Date.now() >= expiresMs) {
       await clearPendingVerification();
@@ -222,6 +235,7 @@
     getSession,
     setSession,
     clearSession,
+    clearAllLocalData,
     getPendingVerification,
     setPendingVerification,
     clearPendingVerification,

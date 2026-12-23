@@ -1,6 +1,6 @@
 # Privacy Policy — Friend'sClub
 
-**Effective Date:** December 20, 2026
+**Effective Date:** December 24, 2026
 
 Friend'sClub is a cross-browser extension for Codeforces that lets you explicitly sync your real Codeforces `/friends` list and privately see who has added you on your own profile page.
 
@@ -10,46 +10,47 @@ When you use **Local Mode** (without connecting a backend), **no data leaves you
 
 When you use **Cloud Mode** (after verifying your Codeforces handle), we process only the minimum data needed for the extension to function:
 
-- **Your verified Codeforces handle** (normalized to lowercase — treated as an online account identifier).
-- **A SHA-256 hash of your session token** (stored on the server so we can authenticate your requests; the plaintext token is never stored in our database).
-- **Friend handles read from Codeforces pages (`websiteContent`)** when you explicitly click **Sync Friends Now** on `https://codeforces.com/friends` (and, only after you have explicitly synced/consented at least once, subsequent clicks on Codeforces' native yellow friend star icon). We display this notice before syncing:
-  > *"Your Codeforces friends list will be uploaded so those users can see you added them if they verify their account."*
-- **Short-lived verification challenges** (hashed code and expiry timestamp, deleted immediately after verification or expiration).
-- **Temporary rate-limit counters** (IP address or handle bucket + request count, used solely to prevent abuse and cleaned up automatically).
+- **Your verified Codeforces handle** (normalized to lowercase — an online account identifier) and your public **`registrationTimeSeconds`** from the Codeforces API (used solely to detect if a released handle is later re-registered by a different account).
+- **SHA-256 hashes of your session tokens** in `public.sessions` (each browser gets its own session expiring after **30 days**; plaintext tokens are never stored in our database).
+- **Friend handles read from Codeforces pages (`websiteContent`)** when you explicitly click **Sync Friends Now** on `https://codeforces.com/friends` (and, only after you have explicitly completed a Cloud Mode sync for that verified handle, subsequent trusted clicks on Codeforces' native yellow friend star icon).
+  - **Important limitation:** Codeforces' public API does **not** expose a user's private `/friends` list, so the server cannot independently verify that a synced handle is starred on Codeforces. Outgoing friendships are user-asserted, while incoming lists remain strictly owner-only.
+- **Short-lived verification challenges** (hashed code, hashed caller-bound secret, expiry timestamp, and attempt counter; deleted immediately on completion or pruned automatically).
+- **Temporary rate-limit counters** (edge-proxy IP address or handle bucket + request count, used solely to prevent abuse and pruned automatically).
 
 We do **not**:
 - Scrape your Codeforces friends list silently in the background.
 - Collect passwords or Codeforces cookies.
-- Collect emails, real names, addresses, or other private offline personal information.
+- Collect emails, real names, addresses, or other offline personal information.
 - Collect general browsing history or pages outside `codeforces.com/profile/*` and `codeforces.com/friends*`.
 - Include analytics, telemetry, advertising IDs, or tracking scripts.
 
 ## 2. Mandatory Incoming Friend Privacy
 
-A core design rule of Friend'sClub is **owner-only visibility**:
-
-- Your incoming friend list (*"People who added you"*) can only be retrieved by authenticating with your verified session token (`verified_at IS NOT NULL`).
+- Your incoming friend list (*"People who added you"*) can only be retrieved by authenticating with an unexpired, verified session token (`verified_at IS NOT NULL`).
 - Other users **cannot** view your incoming friend list by visiting your profile or changing request parameters.
 - All database tables enforce Row Level Security (RLS) with no direct public access.
-- On your own profile, the extension shows **`X of N identified through this extension`**, where `N` is Codeforces' public `"Friend of: N users"` count and `X` is the subset of verified extension users who synced you.
+- On your own profile, the extension shows **`X of N identified through this extension`**, where `N` is Codeforces' public `"Friend of: N users"` count and `X` is the subset of verified extension users whose synced list includes you.
 
-## 3. How Data Is Stored and Protected
+## 3. Security & Known Limitations
 
 - All communication uses HTTPS.
-- Session tokens are generated with a cryptographically secure random number generator (256-bit entropy) and stored **only as SHA-256 hashes** on the backend.
-- Starting a new verification challenge (`POST /verify-start`) never revokes or rotates an existing active session token; only completing verification (`POST /verify-finish`) after the Codeforces API check succeeds issues a new token.
-- Logging out immediately revokes your token on the server and deletes your session, sync metadata, and cached friend lists from your browser.
-- Public Codeforces profile verification uses the official Codeforces Public API (`https://codeforces.com/api/user.info`) to verify a temporary code you place in your Organization or First Name field. You can remove the code immediately after verifying.
+- Verification challenges bind each public code to a random caller-held `challengeSecret` (never posted on Codeforces), so anyone who sees your temporary code cannot redeem it first or overwrite your challenge.
+- Starting a new verification challenge (`POST /verify-start`) never revokes or rotates existing active session tokens.
+- Multiple browsers can stay verified simultaneously (up to 5 active sessions per account, each expiring after 30 days).
+- Handle renames are not automatically migrated because Codeforces' public API does not expose an immutable numeric user ID; please re-verify and re-sync under your new handle and optionally delete your old record.
+- If a released handle is re-registered by a different Codeforces account (detected via `registrationTimeSeconds` on verification or during periodic 24-hour checks), all prior sessions and friendships for that handle are wiped atomically.
+- If you click **Logout** while offline, your local session and caches are wiped immediately, and the popup warns you that server-side revocation could not be confirmed until your session expires (30 days) or you reconnect.
 
 ## 4. Data Sharing and Selling
 
 We do **not** sell, rent, or share user data with advertisers, data brokers, or third parties. Backend storage and serverless functions are hosted on Supabase solely to operate the extension.
 
-## 5. Data Retention and Deletion
+## 5. Cleanup, Logout, and Self-Service Deletion
 
-- Syncing an updated `/friends` list atomically replaces your previous outgoing list on the server (anyone you unstarred on Codeforces is removed from our database too).
-- You can remove individual entries from the popup or log out at any time to immediately revoke your session token and wipe local caches.
-- To request deletion of your verified account record and associated friendships, contact the extension maintainer via the repository or store listing support link.
+- **Automatic cleanup:** Expired challenges, expired sessions, and rate-limit records older than 1 hour are pruned automatically via `cleanup_expired_state()` (triggered probabilistically during verification requests and optionally scheduled via `pg_cron`).
+- **Logout:** Revokes only the current browser's session token on the server and clears local caches, while keeping your synced friend list on the server so your other browsers continue working.
+- **Delete my account & server data:** Available directly inside the extension popup (two-step confirmation). Calling `POST /account-delete` permanently deletes your `users` row, all active `sessions`, all `friendships` (both where you added others and where others added you), and any pending challenges.
+- **Individual removals:** Removing a handle inside the popup removes it from your stored list immediately, though re-syncing `/friends` later will re-add anyone still starred on Codeforces.
 
 ## 6. Changes to This Policy
 

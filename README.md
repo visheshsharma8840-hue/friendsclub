@@ -120,6 +120,7 @@ supabase link --project-ref YOUR_PROJECT_REF
 supabase functions deploy verify-start
 supabase functions deploy verify-finish
 supabase functions deploy logout
+supabase functions deploy account-delete
 supabase functions deploy friends-sync
 supabase functions deploy friend-add
 supabase functions deploy friend-remove
@@ -138,6 +139,8 @@ const SUPABASE_ANON_KEY = "YOUR_PUBLIC_ANON_KEY";
 ```
 
 > **Security rule:** NEVER put your secret `service_role` key inside `src/lib/config.js` or any extension file.
+>
+> **Note:** `manifests/manifest.base.json` pins `host_permissions` to `https://wpwvdfoksqtpwbryvfjk.supabase.co/*`. If you self-host on a different Supabase project, update that URL in `manifests/manifest.base.json` as well as `src/lib/config.js`.
 
 ### Step 4: Rebuild and reload
 ```bash

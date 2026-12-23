@@ -1,18 +1,25 @@
 -- =============================================================================
--- Friend'sClub — Supabase PostgreSQL Schema
+-- Friend'sClub — Supabase PostgreSQL Schema (v1.1.0)
 --
--- How to apply:
+-- How to apply (safe on both fresh and existing databases):
 --   1. Open your Supabase project -> SQL Editor -> New query
 --   2. Paste this entire file and click "Run"
 --
+-- Optional scheduled cleanup (if pg_cron is enabled on your plan):
+--   SELECT cron.schedule('cfg-cleanup', '*/15 * * * *', $$SELECT public.cleanup_expired_state()$$);
+--   (Edge Functions also run cleanup probabilistically so cleanup happens even
+--   without pg_cron.)
+--
 -- Security summary:
 --   - All handles are normalized to lowercase and validated by CHECK constraints.
---   - Only SHA-256 hashes of session tokens and verification codes are stored.
---   - Composite PK (owner, friend) prevents duplicate friendships.
---   - Index on friendships(friend) makes incoming queries fast.
+--   - Multi-device sessions live in public.sessions with 30-day expiry and only
+--     SHA-256 token hashes stored.
+--   - Verification challenges are bound to BOTH handle AND a caller-held secret
+--     (secret_hash), allowing multiple concurrent challenges per handle so
+--     strangers cannot overwrite or exhaust a real user's challenge.
+--   - Advisory locks serialize concurrent sync_user_friends & add_user_friend
+--     operations per user.
 --   - Row Level Security (RLS) is enabled on every table with NO public policies.
---     Direct browser queries using the anon key are completely blocked.
---     Only server-side Edge Functions (service_role) read/write these tables.
 -- =============================================================================
 
 -- 1. Verified users table
@@ -21,14 +28,31 @@ CREATE TABLE IF NOT EXISTS public.users (
   token_hash                TEXT UNIQUE,
   verified_at               TIMESTAMPTZ,
   registration_time_seconds BIGINT,
+  reg_checked_at            TIMESTAMPTZ,
   created_at                TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 
--- Safe migration for existing databases created before registration_time_seconds existed.
+-- Safe migrations for existing v1.0.x databases.
 ALTER TABLE public.users
   ADD COLUMN IF NOT EXISTS registration_time_seconds BIGINT;
+ALTER TABLE public.users
+  ADD COLUMN IF NOT EXISTS reg_checked_at TIMESTAMPTZ;
 
--- 2. Directed friendship graph: owner added friend
+-- 2. Multi-device expiring sessions (replaces single users.token_hash column)
+CREATE TABLE IF NOT EXISTS public.sessions (
+  token_hash   TEXT PRIMARY KEY,
+  handle       TEXT NOT NULL REFERENCES public.users(handle) ON DELETE CASCADE,
+  created_at   TIMESTAMPTZ NOT NULL DEFAULT now(),
+  expires_at   TIMESTAMPTZ NOT NULL,
+  last_used_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+CREATE INDEX IF NOT EXISTS idx_sessions_handle
+  ON public.sessions (handle);
+CREATE INDEX IF NOT EXISTS idx_sessions_expires_at
+  ON public.sessions (expires_at);
+
+-- 3. Directed friendship graph: owner added friend
 CREATE TABLE IF NOT EXISTS public.friendships (
   owner      TEXT NOT NULL REFERENCES public.users(handle) ON DELETE CASCADE,
   friend     TEXT NOT NULL CHECK (friend ~ '^[a-z0-9_.-]{3,24}$'),
@@ -41,7 +65,7 @@ CREATE TABLE IF NOT EXISTS public.friendships (
 CREATE INDEX IF NOT EXISTS idx_friendships_friend
   ON public.friendships (friend);
 
--- 3. Short-lived verification challenges (one active challenge per handle)
+-- 4. Short-lived verification challenges (multiple allowed per handle, bound to secret_hash)
 CREATE TABLE IF NOT EXISTS public.verification_challenges (
   handle     TEXT PRIMARY KEY CHECK (handle ~ '^[a-z0-9_.-]{3,24}$'),
   code_hash  TEXT NOT NULL,
@@ -50,10 +74,48 @@ CREATE TABLE IF NOT EXISTS public.verification_challenges (
   created_at TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 
+-- Safe migration from v1.0.x single-challenge-per-handle table to multi-challenge secret-bound table.
+ALTER TABLE public.verification_challenges
+  ADD COLUMN IF NOT EXISTS id UUID DEFAULT gen_random_uuid();
+ALTER TABLE public.verification_challenges
+  ADD COLUMN IF NOT EXISTS secret_hash TEXT;
+
+UPDATE public.verification_challenges
+   SET id = gen_random_uuid()
+ WHERE id IS NULL;
+
+-- Delete any legacy rows lacking secret_hash (they cannot be redeemed under v1.1.0 anyway).
+DELETE FROM public.verification_challenges
+ WHERE secret_hash IS NULL;
+
+ALTER TABLE public.verification_challenges
+  ALTER COLUMN id SET NOT NULL;
+ALTER TABLE public.verification_challenges
+  ALTER COLUMN secret_hash SET NOT NULL;
+
+DO $$
+BEGIN
+  IF EXISTS (
+    SELECT 1
+      FROM pg_constraint
+     WHERE conrelid = 'public.verification_challenges'::regclass
+       AND contype = 'p'
+       AND pg_get_constraintdef(oid) = 'PRIMARY KEY (handle)'
+  ) THEN
+    ALTER TABLE public.verification_challenges DROP CONSTRAINT verification_challenges_pkey;
+    ALTER TABLE public.verification_challenges ADD PRIMARY KEY (id);
+  END IF;
+END;
+$$;
+
+CREATE UNIQUE INDEX IF NOT EXISTS idx_verification_challenges_handle_secret
+  ON public.verification_challenges (handle, secret_hash);
+CREATE INDEX IF NOT EXISTS idx_verification_challenges_handle
+  ON public.verification_challenges (handle);
 CREATE INDEX IF NOT EXISTS idx_verification_challenges_expires_at
   ON public.verification_challenges (expires_at);
 
--- 4. Atomic rate limiting buckets
+-- 5. Atomic rate limiting buckets
 CREATE TABLE IF NOT EXISTS public.rate_limits (
   key          TEXT PRIMARY KEY,
   count        INTEGER NOT NULL DEFAULT 1,
@@ -61,7 +123,7 @@ CREATE TABLE IF NOT EXISTS public.rate_limits (
 );
 
 -- Atomic fixed-window rate limiter callable from Edge Functions.
--- Returns TRUE if the request is allowed, FALSE if the limit is exceeded.
+-- Returns TRUE if allowed, FALSE if limit is exceeded.
 CREATE OR REPLACE FUNCTION public.check_rate_limit(
   p_key            TEXT,
   p_max_requests   INTEGER,
@@ -94,13 +156,7 @@ BEGIN
 END;
 $$;
 
--- Restrict helper RPC so anonymous/authenticated browser clients cannot call it directly.
-REVOKE ALL ON FUNCTION public.check_rate_limit(TEXT, INTEGER, INTEGER) FROM PUBLIC;
-REVOKE ALL ON FUNCTION public.check_rate_limit(TEXT, INTEGER, INTEGER) FROM anon, authenticated;
-GRANT EXECUTE ON FUNCTION public.check_rate_limit(TEXT, INTEGER, INTEGER) TO service_role;
-
--- Atomic bulk sync of a user's outgoing friendships in a single transaction.
--- Removes friendships no longer in p_friends and inserts any newly added ones.
+-- Atomic bulk sync of a user's outgoing friendships in a single serialized transaction.
 CREATE OR REPLACE FUNCTION public.sync_user_friends(
   p_owner   TEXT,
   p_friends TEXT[]
@@ -128,6 +184,9 @@ BEGIN
   IF COALESCE(array_length(p_friends, 1), 0) > 1000 THEN
     RAISE EXCEPTION 'Maximum of 1000 friend handles allowed per sync';
   END IF;
+
+  -- Serialize concurrent syncs/adds for the same owner so two syncs never merge.
+  PERFORM pg_advisory_xact_lock(hashtext('cfg_friends:' || v_owner));
 
   SELECT COALESCE(array_agg(DISTINCT h ORDER BY h), ARRAY[]::TEXT[])
     INTO v_clean
@@ -162,14 +221,67 @@ BEGIN
 END;
 $$;
 
-REVOKE ALL ON FUNCTION public.sync_user_friends(TEXT, TEXT[]) FROM PUBLIC;
-REVOKE ALL ON FUNCTION public.sync_user_friends(TEXT, TEXT[]) FROM anon, authenticated;
-GRANT EXECUTE ON FUNCTION public.sync_user_friends(TEXT, TEXT[]) TO service_role;
+-- Atomic single friend addition with advisory lock & 1,000-friend cap.
+-- Re-adding an already-existing friend succeeds (added = FALSE) even at the cap.
+CREATE OR REPLACE FUNCTION public.add_user_friend(
+  p_owner  TEXT,
+  p_friend TEXT,
+  p_max    INTEGER DEFAULT 1000
+)
+RETURNS TABLE (
+  added         BOOLEAN,
+  limit_reached BOOLEAN
+)
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public
+AS $$
+DECLARE
+  v_owner  TEXT := lower(btrim(p_owner));
+  v_friend TEXT := lower(btrim(p_friend));
+  v_exists BOOLEAN;
+  v_count  INTEGER;
+BEGIN
+  IF v_owner IS NULL OR v_owner !~ '^[a-z0-9_.-]{3,24}$' THEN
+    RAISE EXCEPTION 'Invalid owner handle';
+  END IF;
+  IF v_friend IS NULL OR v_friend !~ '^[a-z0-9_.-]{3,24}$' OR v_friend = v_owner THEN
+    RAISE EXCEPTION 'Invalid friend handle';
+  END IF;
 
--- Atomic challenge attempt increment (prevents parallel brute-force race).
--- Returns the new attempt count, or NULL if no active challenge exists.
+  PERFORM pg_advisory_xact_lock(hashtext('cfg_friends:' || v_owner));
+
+  SELECT EXISTS (
+    SELECT 1 FROM public.friendships WHERE owner = v_owner AND friend = v_friend
+  ) INTO v_exists;
+
+  IF v_exists THEN
+    RETURN QUERY SELECT FALSE, FALSE;
+    RETURN;
+  END IF;
+
+  SELECT count(*)::INTEGER INTO v_count
+    FROM public.friendships
+   WHERE owner = v_owner;
+
+  IF v_count >= p_max THEN
+    RETURN QUERY SELECT FALSE, TRUE;
+    RETURN;
+  END IF;
+
+  INSERT INTO public.friendships (owner, friend)
+  VALUES (v_owner, v_friend)
+  ON CONFLICT (owner, friend) DO NOTHING;
+
+  RETURN QUERY SELECT TRUE, FALSE;
+END;
+$$;
+
+-- Atomic challenge attempt increment scoped to (handle, secret_hash).
+-- Only called on a wrong code guess, never on CF API errors or unsaved codes.
 CREATE OR REPLACE FUNCTION public.increment_challenge_attempt(
-  p_handle TEXT
+  p_handle      TEXT,
+  p_secret_hash TEXT
 )
 RETURNS INTEGER
 LANGUAGE plpgsql
@@ -182,6 +294,7 @@ BEGIN
   UPDATE public.verification_challenges
      SET attempts = attempts + 1
    WHERE handle = lower(btrim(p_handle))
+     AND secret_hash = p_secret_hash
      AND expires_at > now()
   RETURNING attempts INTO v_attempts;
 
@@ -189,15 +302,12 @@ BEGIN
 END;
 $$;
 
-REVOKE ALL ON FUNCTION public.increment_challenge_attempt(TEXT) FROM PUBLIC;
-REVOKE ALL ON FUNCTION public.increment_challenge_attempt(TEXT) FROM anon, authenticated;
-GRANT EXECUTE ON FUNCTION public.increment_challenge_attempt(TEXT) TO service_role;
-
 -- Atomic single-use challenge consumption (DELETE ... RETURNING).
--- Guarantees at most one concurrent verify-finish request can redeem a code.
+-- Requires BOTH matching code_hash AND caller's secret_hash.
 CREATE OR REPLACE FUNCTION public.consume_verification_challenge(
-  p_handle    TEXT,
-  p_code_hash TEXT
+  p_handle      TEXT,
+  p_code_hash   TEXT,
+  p_secret_hash TEXT
 )
 RETURNS BOOLEAN
 LANGUAGE plpgsql
@@ -205,23 +315,74 @@ SECURITY DEFINER
 SET search_path = public
 AS $$
 DECLARE
-  v_deleted TEXT;
+  v_deleted UUID;
 BEGIN
   DELETE FROM public.verification_challenges
    WHERE handle = lower(btrim(p_handle))
      AND code_hash = p_code_hash
+     AND secret_hash = p_secret_hash
      AND expires_at > now()
-  RETURNING handle INTO v_deleted;
+  RETURNING id INTO v_deleted;
 
   RETURN v_deleted IS NOT NULL;
 END;
 $$;
 
-REVOKE ALL ON FUNCTION public.consume_verification_challenge(TEXT, TEXT) FROM PUBLIC;
-REVOKE ALL ON FUNCTION public.consume_verification_challenge(TEXT, TEXT) FROM anon, authenticated;
-GRANT EXECUTE ON FUNCTION public.consume_verification_challenge(TEXT, TEXT) TO service_role;
+-- Atomic reset when a released Codeforces handle is re-registered by a new account.
+-- Uses parameterized SQL (safe for dotted handles like "a.b.c") in one transaction.
+CREATE OR REPLACE FUNCTION public.reset_user_for_reregistration(
+  p_handle       TEXT,
+  p_new_reg_time BIGINT
+)
+RETURNS VOID
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public
+AS $$
+DECLARE
+  v_handle TEXT := lower(btrim(p_handle));
+BEGIN
+  IF v_handle IS NULL OR v_handle !~ '^[a-z0-9_.-]{3,24}$' THEN
+    RAISE EXCEPTION 'Invalid handle';
+  END IF;
 
--- Optional maintenance helper to clear expired challenges and old rate-limit rows.
+  DELETE FROM public.sessions WHERE handle = v_handle;
+  DELETE FROM public.friendships WHERE owner = v_handle OR friend = v_handle;
+  DELETE FROM public.verification_challenges WHERE handle = v_handle;
+
+  UPDATE public.users
+     SET token_hash = NULL,
+         verified_at = NULL,
+         registration_time_seconds = p_new_reg_time,
+         reg_checked_at = now()
+   WHERE handle = v_handle;
+END;
+$$;
+
+-- Atomic self-service account & data deletion.
+CREATE OR REPLACE FUNCTION public.delete_user_account(
+  p_handle TEXT
+)
+RETURNS VOID
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public
+AS $$
+DECLARE
+  v_handle TEXT := lower(btrim(p_handle));
+BEGIN
+  IF v_handle IS NULL OR v_handle !~ '^[a-z0-9_.-]{3,24}$' THEN
+    RAISE EXCEPTION 'Invalid handle';
+  END IF;
+
+  DELETE FROM public.sessions WHERE handle = v_handle;
+  DELETE FROM public.friendships WHERE owner = v_handle OR friend = v_handle;
+  DELETE FROM public.verification_challenges WHERE handle = v_handle;
+  DELETE FROM public.users WHERE handle = v_handle;
+END;
+$$;
+
+-- Maintenance cleanup for expired challenges, expired sessions, and old rate limits.
 CREATE OR REPLACE FUNCTION public.cleanup_expired_state()
 RETURNS VOID
 LANGUAGE plpgsql
@@ -229,34 +390,58 @@ SECURITY DEFINER
 SET search_path = public
 AS $$
 BEGIN
-  DELETE FROM public.verification_challenges WHERE expires_at < now();
+  DELETE FROM public.verification_challenges WHERE expires_at <= now();
+  DELETE FROM public.sessions WHERE expires_at <= now();
   DELETE FROM public.rate_limits WHERE window_start < now() - INTERVAL '1 hour';
 END;
 $$;
 
-REVOKE ALL ON FUNCTION public.cleanup_expired_state() FROM PUBLIC;
-REVOKE ALL ON FUNCTION public.cleanup_expired_state() FROM anon, authenticated;
+-- Lock down all RPCs to service_role only.
+REVOKE ALL ON FUNCTION public.check_rate_limit(TEXT, INTEGER, INTEGER) FROM PUBLIC, anon, authenticated;
+GRANT EXECUTE ON FUNCTION public.check_rate_limit(TEXT, INTEGER, INTEGER) TO service_role;
+
+REVOKE ALL ON FUNCTION public.sync_user_friends(TEXT, TEXT[]) FROM PUBLIC, anon, authenticated;
+GRANT EXECUTE ON FUNCTION public.sync_user_friends(TEXT, TEXT[]) TO service_role;
+
+REVOKE ALL ON FUNCTION public.add_user_friend(TEXT, TEXT, INTEGER) FROM PUBLIC, anon, authenticated;
+GRANT EXECUTE ON FUNCTION public.add_user_friend(TEXT, TEXT, INTEGER) TO service_role;
+
+REVOKE ALL ON FUNCTION public.increment_challenge_attempt(TEXT, TEXT) FROM PUBLIC, anon, authenticated;
+GRANT EXECUTE ON FUNCTION public.increment_challenge_attempt(TEXT, TEXT) TO service_role;
+
+REVOKE ALL ON FUNCTION public.consume_verification_challenge(TEXT, TEXT, TEXT) FROM PUBLIC, anon, authenticated;
+GRANT EXECUTE ON FUNCTION public.consume_verification_challenge(TEXT, TEXT, TEXT) TO service_role;
+
+REVOKE ALL ON FUNCTION public.reset_user_for_reregistration(TEXT, BIGINT) FROM PUBLIC, anon, authenticated;
+GRANT EXECUTE ON FUNCTION public.reset_user_for_reregistration(TEXT, BIGINT) TO service_role;
+
+REVOKE ALL ON FUNCTION public.delete_user_account(TEXT) FROM PUBLIC, anon, authenticated;
+GRANT EXECUTE ON FUNCTION public.delete_user_account(TEXT) TO service_role;
+
+REVOKE ALL ON FUNCTION public.cleanup_expired_state() FROM PUBLIC, anon, authenticated;
 GRANT EXECUTE ON FUNCTION public.cleanup_expired_state() TO service_role;
 
 -- =============================================================================
 -- Row Level Security (Deny-by-default for client roles)
 -- =============================================================================
 ALTER TABLE public.users ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.sessions ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.friendships ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.verification_challenges ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.rate_limits ENABLE ROW LEVEL SECURITY;
 
--- Explicitly revoke direct table access from public browser roles as defense in depth.
 REVOKE ALL ON TABLE public.users FROM anon, authenticated;
+REVOKE ALL ON TABLE public.sessions FROM anon, authenticated;
 REVOKE ALL ON TABLE public.friendships FROM anon, authenticated;
 REVOKE ALL ON TABLE public.verification_challenges FROM anon, authenticated;
 REVOKE ALL ON TABLE public.rate_limits FROM anon, authenticated;
+
 GRANT USAGE ON SCHEMA public TO service_role;
 GRANT ALL ON TABLE
   public.users,
+  public.sessions,
   public.friendships,
   public.verification_challenges,
   public.rate_limits
 TO service_role;
 GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA public TO service_role;
-GRANT EXECUTE ON ALL FUNCTIONS IN SCHEMA public TO service_role;

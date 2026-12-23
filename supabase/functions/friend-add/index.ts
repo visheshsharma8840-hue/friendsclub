@@ -3,16 +3,23 @@
  * Requires: Authorization: Bearer <token>
  * Body: { friend: string }
  *
- * Security:
- * - `owner` is ALWAYS taken from the verified session token (never from the body).
- * - Duplicate additions are harmlessly prevented by the composite PK (owner, friend).
- * - Self-friending is rejected.
+ * Uses atomic add_user_friend RPC (advisory lock + 1,000 cap). Re-adding an
+ * existing friend succeeds (added: false) even at the cap. If refreshing the
+ * full list fails after the write succeeded, still returns HTTP 200.
  */
-import { handlePreflight, jsonResponse, errorResponse } from "../_shared/cors.ts";
+import {
+  handlePreflight,
+  jsonResponse,
+  errorResponse,
+  authFailureResponse,
+  rateLimitFailureResponse,
+} from "../_shared/cors.ts";
 import { getAdminClient } from "../_shared/db.ts";
 import { authenticateRequest } from "../_shared/auth.ts";
-import { checkRateLimit } from "../_shared/rate-limit.ts";
+import { checkRateLimitStatus } from "../_shared/rate-limit.ts";
 import { isValidHandle, normalizeHandle, readJsonBody } from "../_shared/validation.ts";
+
+const MAX_FRIENDS = 1000;
 
 Deno.serve(async (req: Request) => {
   const preflight = handlePreflight(req);
@@ -23,19 +30,20 @@ Deno.serve(async (req: Request) => {
   }
 
   const db = getAdminClient();
-  const authUser = await authenticateRequest(req, db);
-  if (!authUser) {
-    return errorResponse("Authentication required. Please verify your Codeforces account.", 401);
+  const authResult = await authenticateRequest(req, db);
+  if (authResult.status !== "ok") {
+    return authFailureResponse(authResult);
   }
+  const authUser = authResult.user;
 
-  const allowed = await checkRateLimit(db, `friend-add:${authUser.handle}`, 60, 60);
-  if (!allowed) {
-    return errorResponse("Too many requests. Please slow down.", 429);
+  const limit = await checkRateLimitStatus(db, `friend-add:${authUser.handle}`, 60, 60);
+  if (limit !== "ok") {
+    return rateLimitFailureResponse(limit);
   }
 
   const body = await readJsonBody(req);
   if (!body) {
-    return errorResponse("Invalid JSON request body.", 400);
+    return errorResponse("Invalid or oversized JSON request body.", 400);
   }
 
   const friend = normalizeHandle(body.friend);
@@ -47,51 +55,44 @@ Deno.serve(async (req: Request) => {
     return errorResponse("You cannot add yourself as a friend.", 400);
   }
 
-  // Enforce the same 1,000-friend cap as /friends-sync to prevent unbounded inserts.
-  const { count: existingCount, error: countError } = await db
-    .from("friendships")
-    .select("friend", { count: "exact", head: true })
-    .eq("owner", authUser.handle);
+  const { data: rpcRows, error: rpcError } = await db.rpc("add_user_friend", {
+    p_owner: authUser.handle,
+    p_friend: friend,
+    p_max: MAX_FRIENDS,
+  });
 
-  if (countError) {
-    console.error("friend-add count error:", countError.message);
-    return errorResponse("Could not verify friend limit.", 500);
-  }
-
-  if (typeof existingCount === "number" && existingCount >= 1000) {
-    return errorResponse("Maximum friend limit (1000) reached.", 400);
-  }
-
-  // Insert with ignoreDuplicates so duplicate adds never throw errors.
-  const { data: inserted, error: insertError } = await db
-    .from("friendships")
-    .upsert(
-      { owner: authUser.handle, friend },
-      { onConflict: "owner,friend", ignoreDuplicates: true }
-    )
-    .select("friend");
-
-  if (insertError) {
-    console.error("friend-add db error:", insertError.message);
+  if (rpcError) {
+    console.error("friend-add rpc error:", rpcError.message);
     return errorResponse("Could not save friendship.", 500);
+  }
+
+  const stat = Array.isArray(rpcRows) ? rpcRows[0] : rpcRows;
+  if (stat && stat.limit_reached) {
+    return errorResponse(`Maximum friend limit (${MAX_FRIENDS}) reached.`, 400);
   }
 
   const { data: rows, error: listError } = await db
     .from("friendships")
     .select("friend")
     .eq("owner", authUser.handle)
-    .order("friend", { ascending: true });
+    .order("friend", { ascending: true })
+    .range(0, MAX_FRIENDS);
 
   if (listError) {
     console.error("friend-add list error:", listError.message);
-    return errorResponse("Friend added, but could not refresh list.", 500);
+    return jsonResponse({
+      ok: true,
+      added: Boolean(stat && stat.added),
+      friend,
+      friends: null,
+      listRefreshFailed: true,
+    });
   }
 
-  const friends = (rows || []).map((r) => r.friend);
   return jsonResponse({
     ok: true,
-    added: Array.isArray(inserted) && inserted.length > 0,
+    added: Boolean(stat && stat.added),
     friend,
-    friends,
+    friends: (rows || []).map((r) => r.friend),
   });
 });

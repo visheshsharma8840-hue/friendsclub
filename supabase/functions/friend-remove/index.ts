@@ -3,15 +3,22 @@
  * Requires: Authorization: Bearer <token>
  * Body: { friend: string }
  *
- * Security:
- * - `owner` is ALWAYS taken from the verified session token.
- *   A user can only delete their own outgoing friendships.
+ * If refreshing the full list fails after deleting, still returns HTTP 200
+ * with listRefreshFailed: true so the client knows the removal succeeded.
  */
-import { handlePreflight, jsonResponse, errorResponse } from "../_shared/cors.ts";
+import {
+  handlePreflight,
+  jsonResponse,
+  errorResponse,
+  authFailureResponse,
+  rateLimitFailureResponse,
+} from "../_shared/cors.ts";
 import { getAdminClient } from "../_shared/db.ts";
 import { authenticateRequest } from "../_shared/auth.ts";
-import { checkRateLimit } from "../_shared/rate-limit.ts";
+import { checkRateLimitStatus } from "../_shared/rate-limit.ts";
 import { isValidHandle, normalizeHandle, readJsonBody } from "../_shared/validation.ts";
+
+const MAX_FRIENDS = 1000;
 
 Deno.serve(async (req: Request) => {
   const preflight = handlePreflight(req);
@@ -22,19 +29,20 @@ Deno.serve(async (req: Request) => {
   }
 
   const db = getAdminClient();
-  const authUser = await authenticateRequest(req, db);
-  if (!authUser) {
-    return errorResponse("Authentication required. Please verify your Codeforces account.", 401);
+  const authResult = await authenticateRequest(req, db);
+  if (authResult.status !== "ok") {
+    return authFailureResponse(authResult);
   }
+  const authUser = authResult.user;
 
-  const allowed = await checkRateLimit(db, `friend-remove:${authUser.handle}`, 60, 60);
-  if (!allowed) {
-    return errorResponse("Too many requests. Please slow down.", 429);
+  const limit = await checkRateLimitStatus(db, `friend-remove:${authUser.handle}`, 60, 60);
+  if (limit !== "ok") {
+    return rateLimitFailureResponse(limit);
   }
 
   const body = await readJsonBody(req);
   if (!body) {
-    return errorResponse("Invalid JSON request body.", 400);
+    return errorResponse("Invalid or oversized JSON request body.", 400);
   }
 
   const friend = normalizeHandle(body.friend);
@@ -58,18 +66,24 @@ Deno.serve(async (req: Request) => {
     .from("friendships")
     .select("friend")
     .eq("owner", authUser.handle)
-    .order("friend", { ascending: true });
+    .order("friend", { ascending: true })
+    .range(0, MAX_FRIENDS);
 
   if (listError) {
     console.error("friend-remove list error:", listError.message);
-    return errorResponse("Friend removed, but could not refresh list.", 500);
+    return jsonResponse({
+      ok: true,
+      removed: Array.isArray(deleted) && deleted.length > 0,
+      friend,
+      friends: null,
+      listRefreshFailed: true,
+    });
   }
 
-  const friends = (rows || []).map((r) => r.friend);
   return jsonResponse({
     ok: true,
     removed: Array.isArray(deleted) && deleted.length > 0,
     friend,
-    friends,
+    friends: (rows || []).map((r) => r.friend),
   });
 });

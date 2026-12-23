@@ -1,9 +1,8 @@
 /**
- * Codeforces Public API helper.
- *
- * Verified live against https://codeforces.com/api/user.info?handles=tourist:
- * Returned User objects include `handle`, `firstName`, `lastName`, and `organization`.
+ * Codeforces Public API helper with global quota guard.
  */
+import type { SupabaseClient } from "./db.ts";
+import { checkRateLimitStatus } from "./rate-limit.ts";
 
 export interface CodeforcesUser {
   handle: string;
@@ -13,7 +12,20 @@ export interface CodeforcesUser {
   registrationTimeSeconds?: number;
 }
 
-export async function fetchCodeforcesUser(handle: string): Promise<CodeforcesUser> {
+export async function fetchCodeforcesUser(
+  handle: string,
+  db?: SupabaseClient
+): Promise<CodeforcesUser> {
+  // Global quota guard so distributed IPs cannot exhaust Codeforces API limits for everyone.
+  if (db) {
+    const quota = await checkRateLimitStatus(db, "cf-api:global", 60, 60, { failClosed: true });
+    if (quota !== "ok") {
+      const err = new Error("Verification is busy right now. Please try again in a minute.");
+      (err as Error & { status?: number }).status = quota === "limited" ? 429 : 503;
+      throw err;
+    }
+  }
+
   const url = `https://codeforces.com/api/user.info?handles=${encodeURIComponent(handle)}`;
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), 10000);
@@ -37,7 +49,9 @@ export async function fetchCodeforcesUser(handle: string): Promise<CodeforcesUse
   }
 
   if (response.status === 429 || response.status === 503) {
-    throw new Error("Codeforces API is rate-limiting requests. Please wait a few seconds and retry.");
+    const err = new Error("Codeforces API is rate-limiting requests. Please wait a few seconds and retry.");
+    (err as Error & { status?: number }).status = 503;
+    throw err;
   }
 
   let data: { status?: string; comment?: string; result?: CodeforcesUser[] };

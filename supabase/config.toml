@@ -13,6 +13,9 @@ verify_jwt = false
 [functions.logout]
 verify_jwt = false
 
+[functions.account-delete]
+verify_jwt = false
+
 [functions.friend-add]
 verify_jwt = false
 

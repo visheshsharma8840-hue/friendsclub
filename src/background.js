@@ -1,11 +1,9 @@
 /**
- * Background script for Friend'sClub.
+ * Background script for Friend'sClub (v1.1.0).
  *
  * Cross-browser loading:
- * - Firefox MV3 loads the helper scripts listed in manifest.firefox.json
- *   under background.scripts before running this file.
- * - Chrome MV3 runs this file as a service worker and loads the same helper
- *   scripts via importScripts().
+ * - Firefox MV3 loads helper scripts listed in manifest.firefox.json background.scripts.
+ * - Chrome MV3 runs this file as a service worker and loads them via importScripts().
  */
 if (typeof importScripts === "function" && typeof globalThis.CFG_BROWSER === "undefined") {
   importScripts(
@@ -31,6 +29,23 @@ if (typeof importScripts === "function" && typeof globalThis.CFG_BROWSER === "un
     return "local";
   }
 
+  /**
+   * Check whether the exact session token used to start an async request is
+   * still active. Prevents late responses from an old session from restoring
+   * cleared caches or erasing a newer session.
+   */
+  async function isTokenStillActive(expectedToken) {
+    if (!expectedToken) return false;
+    const current = await storage.getSession();
+    return Boolean(current && current.token === expectedToken);
+  }
+
+  async function clearIfStillActive(expectedToken) {
+    if (await isTokenStillActive(expectedToken)) {
+      await storage.clearSession();
+    }
+  }
+
   async function getFriendsList(session, options = {}) {
     const { force = false } = options;
 
@@ -42,7 +57,9 @@ if (typeof importScripts === "function" && typeof globalThis.CFG_BROWSER === "un
       };
     }
 
-    const cached = await storage.getFriendsCache(session.handle);
+    const requestToken = session.token;
+    const requestHandle = session.handle;
+    const cached = await storage.getFriendsCache(requestHandle);
     const cacheFresh =
       cached && Date.now() - cached.fetchedAt < config.FRIENDS_CACHE_TTL_MS;
 
@@ -55,17 +72,20 @@ if (typeof importScripts === "function" && typeof globalThis.CFG_BROWSER === "un
     }
 
     try {
-      const data = await api.getMyFriends(session.token);
+      const data = await api.getMyFriends(requestToken);
       const handles = Array.isArray(data && data.friends) ? data.friends : [];
-      await storage.setFriendsCache(session.handle, handles);
+      const clean = [...new Set(handles.map(utils.normalizeHandle).filter(utils.isValidHandle))].sort();
+      if (await isTokenStillActive(requestToken)) {
+        await storage.setFriendsCache(requestHandle, clean);
+      }
       return {
-        handles: [...new Set(handles.map(utils.normalizeHandle).filter(utils.isValidHandle))].sort(),
+        handles: clean,
         fetchedAt: Date.now(),
         source: "server",
       };
     } catch (error) {
       if (error && error.code === "UNAUTHORIZED") {
-        await storage.clearSession();
+        await clearIfStillActive(requestToken);
         throw error;
       }
       if (cached) {
@@ -103,7 +123,14 @@ if (typeof importScripts === "function" && typeof globalThis.CFG_BROWSER === "un
           mode,
           cloudConfigured,
           session: session ? { handle: session.handle, verifiedAt: session.verifiedAt } : null,
-          pendingVerification,
+          pendingVerification: pendingVerification
+            ? {
+                handle: pendingVerification.handle,
+                code: pendingVerification.code,
+                expiresAt: pendingVerification.expiresAt,
+                field: pendingVerification.field,
+              }
+            : null,
           syncMeta,
           friends: [],
           friendsWarning: error.message,
@@ -111,19 +138,27 @@ if (typeof importScripts === "function" && typeof globalThis.CFG_BROWSER === "un
           version: browserApi.runtime.getVersion(),
           socialSettingsUrl: config.CODEFORCES_SOCIAL_SETTINGS_URL,
           friendsPageUrl: "https://codeforces.com/friends",
-          consentText: utils.SYNC_CONSENT_TEXT,
+          consentText: mode === "cloud" ? utils.SYNC_CONSENT_TEXT : utils.LOCAL_SYNC_NOTICE_TEXT,
         };
       }
     }
 
+    const activeMode = sessionExpired ? "local" : mode;
     return {
       ok: true,
-      mode: sessionExpired ? "local" : mode,
+      mode: activeMode,
       cloudConfigured,
       session: sessionExpired || !session
         ? null
         : { handle: session.handle, verifiedAt: session.verifiedAt },
-      pendingVerification,
+      pendingVerification: pendingVerification
+        ? {
+            handle: pendingVerification.handle,
+            code: pendingVerification.code,
+            expiresAt: pendingVerification.expiresAt,
+            field: pendingVerification.field,
+          }
+        : null,
       syncMeta: sessionExpired ? null : syncMeta,
       friends: friendsResult.handles,
       friendsFetchedAt: friendsResult.fetchedAt,
@@ -133,7 +168,7 @@ if (typeof importScripts === "function" && typeof globalThis.CFG_BROWSER === "un
       version: browserApi.runtime.getVersion(),
       socialSettingsUrl: config.CODEFORCES_SOCIAL_SETTINGS_URL,
       friendsPageUrl: "https://codeforces.com/friends",
-      consentText: utils.SYNC_CONSENT_TEXT,
+      consentText: activeMode === "cloud" ? utils.SYNC_CONSENT_TEXT : utils.LOCAL_SYNC_NOTICE_TEXT,
     };
   }
 
@@ -163,10 +198,14 @@ if (typeof importScripts === "function" && typeof globalThis.CFG_BROWSER === "un
 
     const isSelf = Boolean(activeSession && activeSession.handle === profileHandle);
     const isFriend = friends.includes(profileHandle);
+    // Cloud consent MUST come from a real Cloud Mode sync for this exact handle.
+    // A local-only sync never grants consent to upload!
     const hasSyncedConsent = Boolean(
+      activeSession &&
+      mode === "cloud" &&
       syncMeta &&
-      syncMeta.consentedAt &&
-      (!activeSession || !syncMeta.owner || syncMeta.owner === activeSession.handle)
+      syncMeta.cloudConsent === true &&
+      syncMeta.owner === activeSession.handle
     );
 
     return {
@@ -197,9 +236,20 @@ if (typeof importScripts === "function" && typeof globalThis.CFG_BROWSER === "un
 
     const session = await storage.getSession();
     const cloudMode = config.isCloudConfigured() && Boolean(session);
-    const excludeHandle = cloudMode
-      ? session.handle
-      : utils.normalizeHandle(message && message.excludeHandle);
+    const cfHeaderHandle = utils.normalizeHandle(message && message.cfHeaderHandle || message && message.excludeHandle || "");
+
+    // Prevent uploading one Codeforces account's friends under a different verified account.
+    if (cloudMode && (!cfHeaderHandle || cfHeaderHandle !== session.handle)) {
+      return {
+        ok: false,
+        code: "HANDLE_MISMATCH",
+        error: cfHeaderHandle
+          ? `Account mismatch: you are logged into Codeforces as "${cfHeaderHandle}", but verified in Friend'sClub as "${session.handle}". Switch accounts before syncing.`
+          : `Could not confirm which Codeforces account is logged in. Please log in to Codeforces as "${session.handle}" and retry.`,
+      };
+    }
+
+    const excludeHandle = cloudMode ? session.handle : cfHeaderHandle;
 
     const unique = new Set();
     for (const raw of rawHandles) {
@@ -214,21 +264,29 @@ if (typeof importScripts === "function" && typeof globalThis.CFG_BROWSER === "un
     const nowIso = new Date().toISOString();
 
     if (cloudMode) {
+      const requestToken = session.token;
+      const requestHandle = session.handle;
       try {
-        const result = await api.syncFriends(session.token, cleanHandles);
+        const result = await api.syncFriends(requestToken, cleanHandles);
         const synced = Array.isArray(result && result.friends)
           ? result.friends
           : cleanHandles;
-        await storage.setFriendsCache(session.handle, synced);
 
         const existingMeta = await storage.getSyncMeta();
         const syncMeta = {
-          consentedAt: (existingMeta && existingMeta.owner === session.handle && existingMeta.consentedAt) || nowIso,
+          consentedAt:
+            (existingMeta && existingMeta.cloudConsent && existingMeta.owner === requestHandle && existingMeta.consentedAt) ||
+            nowIso,
+          cloudConsent: true,
           lastSyncedAt: nowIso,
           lastSyncedCount: synced.length,
-          owner: session.handle,
+          owner: requestHandle,
         };
-        await storage.setSyncMeta(syncMeta);
+
+        if (await isTokenStillActive(requestToken)) {
+          await storage.setFriendsCache(requestHandle, synced);
+          await storage.setSyncMeta(syncMeta);
+        }
 
         return {
           ok: true,
@@ -241,7 +299,7 @@ if (typeof importScripts === "function" && typeof globalThis.CFG_BROWSER === "un
         };
       } catch (error) {
         if (error && error.code === "UNAUTHORIZED") {
-          await storage.clearSession();
+          await clearIfStillActive(requestToken);
           return {
             ok: false,
             code: "UNAUTHORIZED",
@@ -259,9 +317,10 @@ if (typeof importScripts === "function" && typeof globalThis.CFG_BROWSER === "un
     const addedCount = synced.filter((h) => !prevSet.has(h)).length;
     const removedCount = previous.filter((h) => !nextSet.has(h)).length;
 
-    const existingMeta = await storage.getSyncMeta();
+    // Local-only sync NEVER records cloud upload consent!
     const syncMeta = {
-      consentedAt: (existingMeta && existingMeta.consentedAt) || nowIso,
+      consentedAt: null,
+      cloudConsent: false,
       lastSyncedAt: nowIso,
       lastSyncedCount: synced.length,
       owner: excludeHandle || null,
@@ -292,21 +351,27 @@ if (typeof importScripts === "function" && typeof globalThis.CFG_BROWSER === "un
       if (session.handle === friendHandle) {
         return { ok: false, error: "You cannot add yourself as a friend." };
       }
+      const requestToken = session.token;
+      const requestHandle = session.handle;
       try {
-        const result = await api.addFriend(session.token, friendHandle);
+        const result = await api.addFriend(requestToken, friendHandle);
+        const cached = await storage.getFriendsCache(requestHandle);
         const friends = Array.isArray(result && result.friends)
           ? result.friends
-          : [...new Set([...((await storage.getFriendsCache(session.handle))?.handles || []), friendHandle])].sort();
-        await storage.setFriendsCache(session.handle, friends);
+          : [...new Set([...(cached ? cached.handles : []), friendHandle])].sort();
+        if (await isTokenStillActive(requestToken)) {
+          await storage.setFriendsCache(requestHandle, friends);
+        }
         return {
           ok: true,
           mode: "cloud",
           added: result ? Boolean(result.added) : true,
+          listRefreshFailed: Boolean(result && result.listRefreshFailed),
           friends,
         };
       } catch (error) {
         if (error && error.code === "UNAUTHORIZED") {
-          await storage.clearSession();
+          await clearIfStillActive(requestToken);
           return {
             ok: false,
             code: "UNAUTHORIZED",
@@ -336,22 +401,27 @@ if (typeof importScripts === "function" && typeof globalThis.CFG_BROWSER === "un
     const cloudMode = config.isCloudConfigured() && Boolean(session);
 
     if (cloudMode) {
+      const requestToken = session.token;
+      const requestHandle = session.handle;
       try {
-        const result = await api.removeFriend(session.token, friendHandle);
-        const cached = await storage.getFriendsCache(session.handle);
+        const result = await api.removeFriend(requestToken, friendHandle);
+        const cached = await storage.getFriendsCache(requestHandle);
         const friends = Array.isArray(result && result.friends)
           ? result.friends
           : (cached ? cached.handles.filter((h) => h !== friendHandle) : []);
-        await storage.setFriendsCache(session.handle, friends);
+        if (await isTokenStillActive(requestToken)) {
+          await storage.setFriendsCache(requestHandle, friends);
+        }
         return {
           ok: true,
           mode: "cloud",
           removed: result ? Boolean(result.removed) : true,
+          listRefreshFailed: Boolean(result && result.listRefreshFailed),
           friends,
         };
       } catch (error) {
         if (error && error.code === "UNAUTHORIZED") {
-          await storage.clearSession();
+          await clearIfStillActive(requestToken);
           return {
             ok: false,
             code: "UNAUTHORIZED",
@@ -389,15 +459,17 @@ if (typeof importScripts === "function" && typeof globalThis.CFG_BROWSER === "un
       };
     }
 
+    const requestToken = session.token;
+    const requestHandle = session.handle;
     const force = Boolean(message.force);
-    const cached = await storage.getIncomingCache(session.handle);
+    const cached = await storage.getIncomingCache(requestHandle);
     const cacheFresh =
       cached && Date.now() - cached.fetchedAt < config.INCOMING_CACHE_TTL_MS;
 
     if (cached && cacheFresh && !force) {
       return {
         ok: true,
-        owner: session.handle,
+        owner: requestHandle,
         incoming: cached.handles,
         count: cached.handles.length,
         fetchedAt: cached.fetchedAt,
@@ -407,15 +479,17 @@ if (typeof importScripts === "function" && typeof globalThis.CFG_BROWSER === "un
 
     try {
       // Security: NO handle argument is sent; the backend derives the owner from the token.
-      const data = await api.getMyIncomingFriends(session.token);
+      const data = await api.getMyIncomingFriends(requestToken);
       const incoming = Array.isArray(data && data.incoming)
         ? [...new Set(data.incoming.map(utils.normalizeHandle).filter(utils.isValidHandle))].sort()
         : [];
       const fetchedAt = Date.now();
-      await storage.setIncomingCache(session.handle, incoming);
+      if (await isTokenStillActive(requestToken)) {
+        await storage.setIncomingCache(requestHandle, incoming);
+      }
       return {
         ok: true,
-        owner: session.handle,
+        owner: requestHandle,
         incoming,
         count: incoming.length,
         fetchedAt,
@@ -423,17 +497,17 @@ if (typeof importScripts === "function" && typeof globalThis.CFG_BROWSER === "un
       };
     } catch (error) {
       if (error && error.code === "UNAUTHORIZED") {
-        await storage.clearSession();
+        await clearIfStillActive(requestToken);
         return {
           ok: false,
           code: "UNAUTHORIZED",
           error: "Your session expired or was revoked. Please verify again.",
         };
       }
-      if (cached) {
+      if (cached && (await isTokenStillActive(requestToken))) {
         return {
           ok: true,
-          owner: session.handle,
+          owner: requestHandle,
           incoming: cached.handles,
           count: cached.handles.length,
           fetchedAt: cached.fetchedAt,
@@ -461,14 +535,26 @@ if (typeof importScripts === "function" && typeof globalThis.CFG_BROWSER === "un
 
     try {
       const data = await api.verifyStart(handle);
+      if (!data.code || !data.challengeSecret) {
+        return { ok: false, error: "Server did not return a valid verification challenge." };
+      }
       const pending = {
         handle: utils.normalizeHandle(data.handle || handle),
         code: data.code,
+        challengeSecret: data.challengeSecret,
         expiresAt: data.expiresAt,
         field: data.field || "organization or firstName",
       };
       await storage.setPendingVerification(pending);
-      return { ok: true, pending };
+      return {
+        ok: true,
+        pending: {
+          handle: pending.handle,
+          code: pending.code,
+          expiresAt: pending.expiresAt,
+          field: pending.field,
+        },
+      };
     } catch (error) {
       return { ok: false, code: error.code || "API_ERROR", error: error.message };
     }
@@ -478,13 +564,14 @@ if (typeof importScripts === "function" && typeof globalThis.CFG_BROWSER === "un
     const pending = await storage.getPendingVerification();
     const handle = utils.normalizeHandle((message && message.handle) || (pending && pending.handle));
     const code = (message && message.code) || (pending && pending.code);
+    const challengeSecret = (pending && pending.challengeSecret) || "";
 
-    if (!handle || !code) {
+    if (!handle || !code || !challengeSecret) {
       return { ok: false, error: "No active verification challenge found. Start verification again." };
     }
 
     try {
-      const data = await api.verifyFinish(handle, code);
+      const data = await api.verifyFinish(handle, code, challengeSecret);
       if (!data || !data.token || !data.handle) {
         return { ok: false, error: "Server did not return a valid session token." };
       }
@@ -503,7 +590,9 @@ if (typeof importScripts === "function" && typeof globalThis.CFG_BROWSER === "un
         const handles = Array.isArray(friendsData && friendsData.friends)
           ? friendsData.friends
           : [];
-        await storage.setFriendsCache(session.handle, handles);
+        if (await isTokenStillActive(session.token)) {
+          await storage.setFriendsCache(session.handle, handles);
+        }
       } catch {
         // Non-fatal: popup will retry on open.
       }
@@ -522,15 +611,50 @@ if (typeof importScripts === "function" && typeof globalThis.CFG_BROWSER === "un
 
   async function handleLogout() {
     const session = await storage.getSession();
+    let serverRevoked = true;
+    let warning = null;
+
     if (session && config.isCloudConfigured()) {
       try {
         await api.logout(session.token);
-      } catch {
-        // Best-effort revocation; local session is always cleared below.
+      } catch (error) {
+        serverRevoked = false;
+        warning = error instanceof Error
+          ? error.message
+          : "Could not confirm server revocation.";
       }
     }
+
     await storage.clearSession();
-    return { ok: true };
+    return { ok: true, serverRevoked, warning };
+  }
+
+  async function handleDeleteAccount() {
+    const session = await storage.getSession();
+    if (!session || !config.isCloudConfigured()) {
+      await storage.clearAllLocalData();
+      return { ok: true, deletedRemote: false };
+    }
+
+    try {
+      await api.deleteAccount(session.token);
+      await storage.clearAllLocalData();
+      return { ok: true, deletedRemote: true };
+    } catch (error) {
+      if (error && error.code === "UNAUTHORIZED") {
+        await storage.clearAllLocalData();
+        return {
+          ok: false,
+          code: "UNAUTHORIZED",
+          error: "Your session expired before deletion completed. Please verify again to delete server data.",
+        };
+      }
+      return {
+        ok: false,
+        code: error.code || "API_ERROR",
+        error: error.message || "Could not delete server account data.",
+      };
+    }
   }
 
   browserApi.runtime.onMessage(async (message) => {
@@ -560,6 +684,8 @@ if (typeof importScripts === "function" && typeof globalThis.CFG_BROWSER === "un
         return { ok: true };
       case "LOGOUT":
         return handleLogout();
+      case "DELETE_ACCOUNT":
+        return handleDeleteAccount();
       default:
         return { ok: false, error: `Unknown action: ${message.type}` };
     }

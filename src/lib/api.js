@@ -1,10 +1,5 @@
 /**
  * Backend API client for Supabase Edge Functions.
- *
- * All sensitive operations (verification, token issuance, friendships, and
- * owner-only incoming friend queries) happen on the server inside Supabase
- * Edge Functions. This client only sends the public anon key and, for
- * authenticated endpoints, the user's Bearer session token.
  */
 (function () {
   "use strict";
@@ -54,10 +49,12 @@
     }
 
     let payload = null;
+    let parseFailed = false;
     try {
       payload = await response.json();
     } catch {
       payload = null;
+      parseFailed = true;
     }
 
     if (!response.ok) {
@@ -71,7 +68,17 @@
           ? "UNAUTHORIZED"
           : response.status === 429
             ? "RATE_LIMITED"
-            : "API_ERROR";
+            : response.status >= 500
+              ? "SERVER_ERROR"
+              : "API_ERROR";
+      throw err;
+    }
+
+    // Reject non-JSON or non-object 2xx responses instead of silently treating them as empty data.
+    if (parseFailed || !payload || typeof payload !== "object" || Array.isArray(payload)) {
+      const err = new Error("Server returned an invalid response.");
+      err.status = response.status;
+      err.code = "INVALID_RESPONSE";
       throw err;
     }
 
@@ -85,18 +92,26 @@
     });
   }
 
-  function verifyFinish(handle, code) {
+  function verifyFinish(handle, code, challengeSecret) {
     return request("verify-finish", {
       method: "POST",
       body: {
         handle: globalThis.CFG_UTILS.normalizeHandle(handle),
         code,
+        challengeSecret,
       },
     });
   }
 
   function logout(token) {
     return request("logout", {
+      method: "POST",
+      token,
+    });
+  }
+
+  function deleteAccount(token) {
+    return request("account-delete", {
       method: "POST",
       token,
     });
@@ -149,6 +164,7 @@
     verifyStart,
     verifyFinish,
     logout,
+    deleteAccount,
     addFriend,
     removeFriend,
     syncFriends,

@@ -35,12 +35,24 @@
             <span class="label">Verified Handle</span>
             <a id="verifiedHandleLink" class="handle-link" target="_blank" rel="noopener noreferrer"></a>
           </div>
-          <button id="logoutBtn" type="button" class="btn btn-danger-ghost">Logout</button>
+          <div class="account-actions">
+            <button id="logoutBtn" type="button" class="btn btn-danger-ghost">Logout</button>
+          </div>
         </div>
         <p class="hint">
           Visit your own Codeforces profile and click <strong>See who</strong>
           next to <em>Friend of: N users</em>.
         </p>
+        <div class="delete-row">
+          <button id="deleteAccountBtn" type="button" class="link-danger">Delete my account &amp; server data</button>
+          <div id="deleteConfirmBox" class="confirm-box hidden">
+            <span>Permanently delete your Friend'sClub account and synced friendships?</span>
+            <div class="button-row">
+              <button id="confirmDeleteBtn" type="button" class="btn btn-danger btn-sm flex-1">Yes, Delete</button>
+              <button id="cancelDeleteBtn" type="button" class="btn btn-secondary btn-sm">Cancel</button>
+            </div>
+          </div>
+        </div>
       </div>
 
       <!-- Unverified / Verify Start State -->

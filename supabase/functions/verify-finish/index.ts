@@ -1,26 +1,33 @@
 /**
  * POST /verify-finish
- * Body: { handle: string, code: string }
+ * Body: { handle: string, code: string, challengeSecret: string }
  *
- * Verifies ownership by fetching the user's public Codeforces profile via the
- * official Codeforces API and checking whether `organization` or `firstName`
- * exactly matches the active challenge code (trimmed).
- *
- * Security guarantees:
- * - Fail-closed IP rate limiting
- * - Atomic attempt counter increment (blocks parallel brute-force races)
- * - Rejects renamed/redirected stale handles (canonicalHandle !== handle)
- * - Atomic single-use challenge consumption (DELETE ... RETURNING) BEFORE
- *   issuing/rotating a session token
+ * Security guarantees (v1.1.0):
+ * - Requires the caller's secret `challengeSecret` (never placed on Codeforces),
+ *   so anyone who sees the public verification code cannot hijack the account.
+ * - Scopes lookups, attempts, and atomic consumption to (handle, secret_hash).
+ * - Only increments `attempts` on an actual wrong-code guess (CF API errors and
+ *   unsaved codes do NOT burn the user's 5 attempts).
+ * - Uses global Codeforces API quota guard and rejects renamed handles.
  * - Detects re-registered released handles via registration_time_seconds and
- *   wipes prior friendships so a new owner never inherits private incoming data
- * - Stores ONLY the SHA-256 hash of the new 256-bit random session token
+ *   resets atomically via reset_user_for_reregistration RPC (checking errors!).
+ * - Issues a 30-day multi-device session row in public.sessions (up to 5 active
+ *   sessions per user, so verifying on a second browser won't sign out the first).
  */
-import { handlePreflight, jsonResponse, errorResponse } from "../_shared/cors.ts";
+import {
+  handlePreflight,
+  jsonResponse,
+  errorResponse,
+  rateLimitFailureResponse,
+} from "../_shared/cors.ts";
 import { getAdminClient } from "../_shared/db.ts";
-import { constantTimeEqual, generateSessionToken, sha256Hex } from "../_shared/crypto.ts";
+import {
+  constantTimeEqual,
+  generateSessionToken,
+  sha256Hex,
+} from "../_shared/crypto.ts";
 import { fetchCodeforcesUser } from "../_shared/codeforces.ts";
-import { checkRateLimit } from "../_shared/rate-limit.ts";
+import { checkRateLimitStatus, maybeCleanupExpiredState } from "../_shared/rate-limit.ts";
 import {
   getClientIp,
   isValidHandle,
@@ -29,6 +36,8 @@ import {
 } from "../_shared/validation.ts";
 
 const MAX_ATTEMPTS = 5;
+const MAX_SESSIONS_PER_USER = 5;
+const SESSION_TTL_MS = 30 * 24 * 60 * 60 * 1000; // 30 days
 const CODE_REGEX = /^CFG-[ABCDEFGHJKLMNPQRSTUVWXYZ23456789]{4}-[ABCDEFGHJKLMNPQRSTUVWXYZ23456789]{4}$/;
 
 Deno.serve(async (req: Request) => {
@@ -41,11 +50,12 @@ Deno.serve(async (req: Request) => {
 
   const body = await readJsonBody(req);
   if (!body) {
-    return errorResponse("Invalid JSON request body.", 400);
+    return errorResponse("Invalid or oversized JSON request body.", 400);
   }
 
   const handle = normalizeHandle(body.handle);
   const code = typeof body.code === "string" ? body.code.trim().toUpperCase() : "";
+  const challengeSecret = typeof body.challengeSecret === "string" ? body.challengeSecret.trim() : "";
 
   if (!isValidHandle(handle)) {
     return errorResponse("Invalid Codeforces handle.", 400);
@@ -53,19 +63,27 @@ Deno.serve(async (req: Request) => {
   if (!CODE_REGEX.test(code)) {
     return errorResponse("Invalid verification code format.", 400);
   }
+  if (!challengeSecret.startsWith("chs_") || challengeSecret.length < 32 || challengeSecret.length > 128) {
+    return errorResponse("Missing verification challenge secret. Please start verification again.", 400);
+  }
 
   const db = getAdminClient();
   const ip = getClientIp(req);
 
-  const ipAllowed = await checkRateLimit(db, `verify-finish:ip:${ip}`, 15, 600, { failClosed: true });
-  if (!ipAllowed) {
-    return errorResponse("Too many verification attempts. Please wait a few minutes.", 429);
+  const ipLimit = await checkRateLimitStatus(db, `verify-finish:ip:${ip}`, 15, 600);
+  if (ipLimit !== "ok") {
+    return rateLimitFailureResponse(ipLimit);
   }
+
+  await maybeCleanupExpiredState(db);
+
+  const secretHash = await sha256Hex(challengeSecret);
 
   const { data: challenge, error: fetchError } = await db
     .from("verification_challenges")
-    .select("handle, code_hash, expires_at, attempts")
+    .select("id, handle, code_hash, expires_at, attempts")
     .eq("handle", handle)
+    .eq("secret_hash", secretHash)
     .maybeSingle();
 
   if (fetchError) {
@@ -74,48 +92,54 @@ Deno.serve(async (req: Request) => {
   }
 
   if (!challenge) {
-    return errorResponse("No active verification challenge for this handle. Start again.", 400);
+    return errorResponse("No matching verification challenge found. Please start verification again.", 400);
   }
 
   if (Date.now() >= Date.parse(challenge.expires_at)) {
-    await db.from("verification_challenges").delete().eq("handle", handle);
+    await db
+      .from("verification_challenges")
+      .delete()
+      .eq("handle", handle)
+      .eq("secret_hash", secretHash);
     return errorResponse("Verification challenge expired. Please request a new code.", 400);
   }
 
-  // Atomically increment attempt counter to prevent parallel brute-force bypasses.
-  const { data: newAttempts, error: attemptError } = await db.rpc("increment_challenge_attempt", {
-    p_handle: handle,
-  });
-
-  if (attemptError) {
-    console.error("increment_challenge_attempt rpc error:", attemptError.message);
-    return errorResponse("Could not process verification attempt.", 500);
+  if (challenge.attempts >= MAX_ATTEMPTS) {
+    await db
+      .from("verification_challenges")
+      .delete()
+      .eq("handle", handle)
+      .eq("secret_hash", secretHash);
+    return errorResponse("Too many wrong code attempts. Please request a new code.", 429);
   }
 
-  if (newAttempts === null || typeof newAttempts !== "number") {
-    return errorResponse("Verification challenge expired or was already used. Start again.", 400);
-  }
-
-  if (newAttempts > MAX_ATTEMPTS) {
-    await db.from("verification_challenges").delete().eq("handle", handle);
-    return errorResponse("Too many failed attempts. Please request a new code.", 429);
-  }
-
+  // Only increment attempts on a WRONG code guess (never on CF errors or unsaved profile).
   const submittedHash = await sha256Hex(code);
   if (!constantTimeEqual(submittedHash, challenge.code_hash)) {
+    const { data: newAttempts } = await db.rpc("increment_challenge_attempt", {
+      p_handle: handle,
+      p_secret_hash: secretHash,
+    });
+    if (typeof newAttempts === "number" && newAttempts >= MAX_ATTEMPTS) {
+      await db
+        .from("verification_challenges")
+        .delete()
+        .eq("handle", handle)
+        .eq("secret_hash", secretHash);
+      return errorResponse("Too many wrong code attempts. Please request a new code.", 429);
+    }
     return errorResponse("Verification code does not match the active challenge.", 400);
   }
 
-  // Fetch live profile data from Codeforces API.
+  // Fetch live profile data from Codeforces API (guarded by global CF API quota).
   let cfUser;
   try {
-    cfUser = await fetchCodeforcesUser(handle);
+    cfUser = await fetchCodeforcesUser(handle, db);
   } catch (err) {
-    const status = (err as Error & { status?: number }).status === 404 ? 404 : 502;
+    const status = (err as Error & { status?: number }).status || 502;
     return errorResponse(err instanceof Error ? err.message : "Codeforces lookup failed.", status);
   }
 
-  // Reject stale renamed handles (Codeforces API redirects to the current handle).
   const canonicalHandle = normalizeHandle(cfUser.handle);
   if (canonicalHandle && canonicalHandle !== handle) {
     return errorResponse(
@@ -134,11 +158,11 @@ Deno.serve(async (req: Request) => {
     );
   }
 
-  // Atomically consume the challenge BEFORE minting/rotating the session token.
-  // Guarantees strictly single-use even if two verify-finish requests race.
+  // Atomically consume the challenge (requires BOTH matching code_hash and secret_hash).
   const { data: consumed, error: consumeError } = await db.rpc("consume_verification_challenge", {
     p_handle: handle,
     p_code_hash: submittedHash,
+    p_secret_hash: secretHash,
   });
 
   if (consumeError) {
@@ -150,56 +174,93 @@ Deno.serve(async (req: Request) => {
     return errorResponse("Verification challenge expired or was already used. Start again.", 400);
   }
 
-  // Protect against a released handle being re-registered by someone else.
   const currentRegTime =
     typeof cfUser.registrationTimeSeconds === "number" &&
     Number.isFinite(cfUser.registrationTimeSeconds)
       ? Math.floor(cfUser.registrationTimeSeconds)
       : null;
 
-  if (currentRegTime !== null) {
-    const { data: existingUser } = await db
-      .from("users")
-      .select("registration_time_seconds")
-      .eq("handle", handle)
-      .maybeSingle();
+  const { data: existingUser, error: existingErr } = await db
+    .from("users")
+    .select("registration_time_seconds")
+    .eq("handle", handle)
+    .maybeSingle();
 
-    const prevRegTime =
-      existingUser && existingUser.registration_time_seconds !== null
-        ? Number(existingUser.registration_time_seconds)
-        : null;
+  if (existingErr) {
+    console.error("verify-finish existing user error:", existingErr.message);
+    return errorResponse("Could not verify account status.", 500);
+  }
 
-    if (prevRegTime !== null && prevRegTime !== currentRegTime) {
-      // Different Codeforces account now owns this handle: wipe old private graph!
-      await db.from("friendships").delete().or(`owner.eq.${handle},friend.eq.${handle}`);
+  const prevRegTime =
+    existingUser && existingUser.registration_time_seconds !== null && typeof existingUser.registration_time_seconds !== "undefined"
+      ? Number(existingUser.registration_time_seconds)
+      : null;
+
+  if (currentRegTime !== null && prevRegTime !== null && prevRegTime !== currentRegTime) {
+    // Different Codeforces account now owns this handle: atomically wipe sessions & friendships!
+    const { error: resetErr } = await db.rpc("reset_user_for_reregistration", {
+      p_handle: handle,
+      p_new_reg_time: currentRegTime,
+    });
+    if (resetErr) {
+      console.error("reset_user_for_reregistration rpc error:", resetErr.message);
+      return errorResponse("Could not safely reset re-registered handle.", 500);
     }
   }
 
-  // Issue a new opaque CSPRNG token and store ONLY its SHA-256 hash.
-  const token = generateSessionToken();
-  const tokenHash = await sha256Hex(token);
-  const verifiedAt = new Date().toISOString();
+  const nowIso = new Date().toISOString();
+  const expiresAt = new Date(Date.now() + SESSION_TTL_MS).toISOString();
 
-  const { error: userError } = await db
-    .from("users")
-    .upsert(
-      {
-        handle,
-        token_hash: tokenHash,
-        verified_at: verifiedAt,
-        registration_time_seconds: currentRegTime,
-      },
-      { onConflict: "handle" }
-    );
+  const { error: userError } = await db.from("users").upsert(
+    {
+      handle,
+      verified_at: nowIso,
+      registration_time_seconds: currentRegTime,
+      reg_checked_at: nowIso,
+    },
+    { onConflict: "handle" }
+  );
 
   if (userError) {
     console.error("verify-finish user upsert error:", userError.message);
     return errorResponse("Could not save verified account.", 500);
   }
 
+  // Prune expired sessions and cap active sessions per user (keeping oldest evicted).
+  await db.from("sessions").delete().eq("handle", handle).lte("expires_at", nowIso);
+  const { data: existingSessions } = await db
+    .from("sessions")
+    .select("token_hash, created_at")
+    .eq("handle", handle)
+    .order("created_at", { ascending: true });
+
+  if (Array.isArray(existingSessions) && existingSessions.length >= MAX_SESSIONS_PER_USER) {
+    const toRemove = existingSessions
+      .slice(0, existingSessions.length - MAX_SESSIONS_PER_USER + 1)
+      .map((s) => s.token_hash);
+    await db.from("sessions").delete().in("token_hash", toRemove);
+  }
+
+  const token = generateSessionToken();
+  const tokenHash = await sha256Hex(token);
+
+  const { error: sessionInsertError } = await db.from("sessions").insert({
+    token_hash: tokenHash,
+    handle,
+    expires_at: expiresAt,
+    created_at: nowIso,
+    last_used_at: nowIso,
+  });
+
+  if (sessionInsertError) {
+    console.error("verify-finish session insert error:", sessionInsertError.message);
+    return errorResponse("Could not create session token.", 500);
+  }
+
   return jsonResponse({
     handle,
     token,
-    verifiedAt,
+    verifiedAt: nowIso,
+    expiresAt,
   });
 });

@@ -91,6 +91,8 @@ function validateTarget(target) {
   const forbidden = [
     { pattern: /\bservice_role\b/i, label: "service_role key reference" },
     { pattern: /SUPABASE_SERVICE_ROLE_KEY/, label: "SUPABASE_SERVICE_ROLE_KEY reference" },
+    { pattern: /\bsb_secret_[A-Za-z0-9_-]+/, label: "Supabase secret key (sb_secret_)" },
+    { pattern: /\beyJhbGci[A-Za-z0-9_.-]{20,}/, label: "hardcoded JWT secret token" },
     { pattern: /\.innerHTML\s*=/, label: "innerHTML assignment (use textContent/DOM APIs)" },
     { pattern: /\.outerHTML\s*=/, label: "outerHTML assignment" },
     { pattern: /\beval\s*\(/, label: "eval() call" },

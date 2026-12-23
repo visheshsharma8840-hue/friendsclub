@@ -1,5 +1,5 @@
 /**
- * Handle validation, JSON body limits, and proxy-safe IP helpers
+ * Handle validation, streaming JSON body limits, and proxy-safe IP helpers
  * shared across Edge Functions.
  */
 export const HANDLE_REGEX = /^[a-z0-9_.-]{3,24}$/;
@@ -14,21 +14,45 @@ export function isValidHandle(handle: string): boolean {
   return HANDLE_REGEX.test(handle);
 }
 
+/**
+ * Stream-read request body and abort immediately once byte count exceeds MAX_BODY_BYTES
+ * so oversized payloads cannot be buffered fully into memory.
+ */
 export async function readJsonBody(req: Request): Promise<Record<string, unknown> | null> {
   const contentLength = Number(req.headers.get("content-length") || "0");
   if (Number.isFinite(contentLength) && contentLength > MAX_BODY_BYTES) {
     return null;
   }
 
-  let rawText: string;
-  try {
-    rawText = await req.text();
-  } catch {
-    return null;
-  }
-
-  if (rawText.length > MAX_BODY_BYTES) {
-    return null;
+  let rawText = "";
+  if (req.body && typeof req.body.getReader === "function") {
+    const reader = req.body.getReader();
+    const decoder = new TextDecoder("utf-8");
+    let totalBytes = 0;
+    try {
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        totalBytes += value.byteLength;
+        if (totalBytes > MAX_BODY_BYTES) {
+          await reader.cancel().catch(() => {});
+          return null;
+        }
+        rawText += decoder.decode(value, { stream: true });
+      }
+      rawText += decoder.decode();
+    } catch {
+      return null;
+    }
+  } else {
+    try {
+      rawText = await req.text();
+    } catch {
+      return null;
+    }
+    if (new TextEncoder().encode(rawText).byteLength > MAX_BODY_BYTES) {
+      return null;
+    }
   }
 
   try {

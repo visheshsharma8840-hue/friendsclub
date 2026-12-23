@@ -28,3 +28,20 @@ export function jsonResponse(body: Record<string, unknown>, status = 200): Respo
 export function errorResponse(message: string, status = 400): Response {
   return jsonResponse({ error: message }, status);
 }
+
+export function authFailureResponse(result: { status: string; message?: string }): Response {
+  if (result.status === "rate_limited") {
+    return errorResponse(result.message || "Too many requests. Please slow down.", 429);
+  }
+  if (result.status === "error") {
+    return errorResponse(result.message || "Authentication service temporarily unavailable.", 503);
+  }
+  return errorResponse(result.message || "Authentication required.", 401);
+}
+
+export function rateLimitFailureResponse(status: "limited" | "error"): Response {
+  if (status === "error") {
+    return errorResponse("Rate limiter temporarily unavailable. Please try again.", 503);
+  }
+  return errorResponse("Too many requests. Please slow down.", 429);
+}

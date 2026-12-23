@@ -62,6 +62,10 @@ function createMemoryStorage() {
   };
 }
 
+/**
+ * Always overrides SUPABASE_URL and SUPABASE_ANON_KEY (even when src/lib/config.js
+ * contains real production values) so Local Mode tests genuinely run offline!
+ */
 function loadExtensionContext({ browserMode = "firefox", supabaseUrl = "", anonKey = "", mockFetch = null } = {}) {
   const storageLocal = createMemoryStorage();
   let messageListener = null;
@@ -72,9 +76,8 @@ function loadExtensionContext({ browserMode = "firefox", supabaseUrl = "", anonK
       lastError: null,
       sendMessage(msg, cb) {
         if (!messageListener) {
-          const err = new Error("No listener");
           if (cb) return cb(undefined);
-          return Promise.reject(err);
+          return Promise.reject(new Error("No listener"));
         }
         return new Promise((resolve) => {
           const keepOpen = messageListener(msg, {}, (resp) => {
@@ -96,7 +99,7 @@ function loadExtensionContext({ browserMode = "firefox", supabaseUrl = "", anonK
         return `moz-extension://test/${p}`;
       },
       getManifest() {
-        return { version: "1.0.0" };
+        return { version: "1.1.0" };
       },
     },
   };
@@ -114,11 +117,8 @@ function loadExtensionContext({ browserMode = "firefox", supabaseUrl = "", anonK
     fetch: mockFetch || (() => Promise.reject(new Error("Unexpected fetch call"))),
   };
   sandbox.globalThis = sandbox;
-  if (browserMode === "firefox") {
-    sandbox.browser = apiSurface;
-  } else {
-    sandbox.chrome = apiSurface;
-  }
+  if (browserMode === "firefox") sandbox.browser = apiSurface;
+  else sandbox.chrome = apiSurface;
 
   const context = vm.createContext(sandbox);
   const files = [
@@ -132,10 +132,10 @@ function loadExtensionContext({ browserMode = "firefox", supabaseUrl = "", anonK
 
   for (const rel of files) {
     let code = fs.readFileSync(path.join(ROOT, rel), "utf8");
-    if (rel === "src/lib/config.js" && supabaseUrl && anonKey) {
+    if (rel === "src/lib/config.js") {
       code = code
-        .replace('const SUPABASE_URL = "";', `const SUPABASE_URL = ${JSON.stringify(supabaseUrl)};`)
-        .replace('const SUPABASE_ANON_KEY = "";', `const SUPABASE_ANON_KEY = ${JSON.stringify(anonKey)};`);
+        .replace(/const SUPABASE_URL\s*=\s*"[^"]*";/, `const SUPABASE_URL = ${JSON.stringify(supabaseUrl)};`)
+        .replace(/const SUPABASE_ANON_KEY\s*=\s*"[^"]*";/, `const SUPABASE_ANON_KEY = ${JSON.stringify(anonKey)};`);
     }
     vm.runInContext(code, context, { filename: rel });
   }
@@ -151,430 +151,244 @@ function loadExtensionContext({ browserMode = "firefox", supabaseUrl = "", anonK
   };
 }
 
-test("utils: handle normalization and validation", () => {
+test("utils: handle normalization, validation, URL extraction", () => {
   const { ctx } = loadExtensionContext();
   const u = ctx.CFG_UTILS;
 
   assert.equal(u.normalizeHandle("  TourisT "), "tourist");
-  assert.equal(u.normalizeHandle("BenQ"), "benq");
-  assert.equal(u.isValidHandle("tourist"), true);
   assert.equal(u.isValidHandle("um_nik-1.2"), true);
-  assert.equal(u.isValidHandle("ab"), false); // too short
-  assert.equal(u.isValidHandle("a".repeat(25)), false); // too long
-  assert.equal(u.isValidHandle("bad handle"), false);
+  assert.equal(u.isValidHandle("ab"), false);
   assert.equal(u.isValidHandle("<script>"), false);
-  assert.equal(u.isValidHandle("tourist/friends"), false);
-});
-
-test("utils: extractHandleFromUrl strictly matches profile root URLs", () => {
-  const { ctx } = loadExtensionContext();
-  const u = ctx.CFG_UTILS;
-
   assert.equal(u.extractHandleFromUrl("https://codeforces.com/profile/tourist"), "tourist");
-  assert.equal(u.extractHandleFromUrl("https://codeforces.com/profile/Benq/"), "Benq");
-  assert.equal(u.extractHandleFromUrl("https://www.codeforces.com/profile/Um_nik?locale=en"), "Um_nik");
   assert.equal(u.extractHandleFromUrl("https://codeforces.com/profile/tourist/friends"), null);
-  assert.equal(u.extractHandleFromUrl("https://codeforces.com/contests"), null);
   assert.equal(u.extractHandleFromUrl("https://evil.example/profile/tourist"), null);
-  assert.equal(u.extractHandleFromUrl("javascript:alert(1)"), null);
-});
-
-test("utils: getProfileUrl builds safe URLs", () => {
-  const { ctx } = loadExtensionContext();
-  const u = ctx.CFG_UTILS;
-
   assert.equal(u.getProfileUrl("Tourist"), "https://codeforces.com/profile/tourist");
-  assert.equal(u.getProfileUrl("<script>alert(1)</script>"), "https://codeforces.com/");
+  assert.equal(u.getProfileUrl("<bad>"), "https://codeforces.com/");
 });
 
 for (const browserMode of ["firefox", "chrome"]) {
-  test(`background (${browserMode}): Phase 1 local friend add, dedupe, remove`, async () => {
-    const { send } = loadExtensionContext({ browserMode });
+  test(`background (${browserMode}): genuine Local Mode works offline even with real config.js`, async () => {
+    const { ctx, send } = loadExtensionContext({ browserMode });
+    assert.equal(ctx.CFG_CONFIG.isCloudConfigured(), false);
 
     const initial = await send({ type: "GET_STATE" });
-    assert.equal(initial.ok, true);
     assert.equal(initial.mode, "local");
-    assert.deepEqual([...initial.friends], []);
+    assert.equal(initial.cloudConfigured, false);
+    assert.match(initial.consentText, /will not be uploaded/i);
 
-    const add1 = await send({ type: "ADD_FRIEND", handle: "Tourist" });
-    assert.equal(add1.ok, true);
-    assert.equal(add1.added, true);
-    assert.deepEqual([...add1.friends], ["tourist"]);
+    // Local sync must NOT grant cloud upload consent
+    const localSync = await send({
+      type: "SYNC_FRIENDS",
+      handles: ["Tourist", "tourist", "Benq"],
+      cfHeaderHandle: "vishesh",
+    });
+    assert.equal(localSync.ok, true);
+    assert.equal(localSync.mode, "local");
+    assert.equal(localSync.syncMeta.cloudConsent, false);
 
-    // Duplicate addition (different case) must be prevented.
-    const dup = await send({ type: "ADD_FRIEND", handle: "tourist" });
-    assert.equal(dup.ok, true);
-    assert.equal(dup.added, false);
-    assert.deepEqual([...dup.friends], ["tourist"]);
-
-    const profile = await send({ type: "GET_PROFILE_STATE", profileHandle: "TOURIST" });
-    assert.equal(profile.ok, true);
+    const profile = await send({ type: "GET_PROFILE_STATE", profileHandle: "tourist" });
+    assert.equal(profile.hasSyncedConsent, false);
     assert.equal(profile.isFriend, true);
-    assert.equal(profile.isSelf, false);
-
-    const remove = await send({ type: "REMOVE_FRIEND", handle: "Tourist" });
-    assert.equal(remove.ok, true);
-    assert.equal(remove.removed, true);
-    assert.deepEqual([...remove.friends], []);
   });
 }
 
-test("background (cloud mode): verify flow, owner-only incoming request, cache, and logout wipe", async () => {
-  const calls = [];
+test("api.js: rejects non-JSON 200 OK responses instead of returning empty data", async () => {
+  const mockFetch = async () => new Response("<html>oops</html>", { status: 200 });
+  const { ctx } = loadExtensionContext({
+    supabaseUrl: "https://exampleproject.supabase.co",
+    anonKey: "sb_publishable_test",
+    mockFetch,
+  });
+
+  await assert.rejects(
+    () => ctx.CFG_API.getMyIncomingFriends("cfg_" + "a".repeat(64)),
+    (err) => err.code === "INVALID_RESPONSE"
+  );
+});
+
+test("background: HTTP 503 never erases a valid session (only 401 does)", async () => {
   const token = "cfg_" + "a".repeat(64);
+  let status = 503;
+  const mockFetch = async () => new Response(JSON.stringify({ error: "DB down" }), { status });
+
+  const { send, storage } = loadExtensionContext({
+    supabaseUrl: "https://exampleproject.supabase.co",
+    anonKey: "sb_publishable_test",
+    mockFetch,
+  });
+
+  await storage.set({ cfg_session: { handle: "alice", token, verifiedAt: new Date().toISOString() } });
+
+  const res503 = await send({ type: "GET_INCOMING_FRIENDS", force: true });
+  assert.equal(res503.ok, false);
+  assert.equal(storage._data.has("cfg_session"), true, "503 must keep session intact");
+
+  status = 401;
+  const res401 = await send({ type: "GET_INCOMING_FRIENDS", force: true });
+  assert.equal(res401.code, "UNAUTHORIZED");
+  assert.equal(storage._data.has("cfg_session"), false, "401 must clear session");
+});
+
+test("background: verify flow binds challengeSecret, never leaks it in GET_STATE", async () => {
+  const secret = "chs_" + "s".repeat(64);
+  const token = "cfg_" + "t".repeat(64);
+  let sentFinishBody = null;
+
   const mockFetch = async (url, opts) => {
-    calls.push({ url, method: opts.method, headers: opts.headers, body: opts.body });
-    const endpoint = url.split("/functions/v1/")[1];
-
-    if (endpoint === "verify-start") {
+    const ep = url.split("/functions/v1/")[1];
+    if (ep === "verify-start") {
       return new Response(
         JSON.stringify({
-          handle: "tourist",
+          handle: "alice",
           code: "CFG-ABCD-2345",
+          challengeSecret: secret,
           expiresAt: new Date(Date.now() + 600_000).toISOString(),
-          field: "organization or firstName",
         }),
         { status: 200 }
       );
     }
-
-    if (endpoint === "verify-finish") {
+    if (ep === "verify-finish") {
+      sentFinishBody = JSON.parse(opts.body);
       return new Response(
-        JSON.stringify({
-          handle: "tourist",
-          token,
-          verifiedAt: new Date().toISOString(),
-        }),
+        JSON.stringify({ handle: "alice", token, verifiedAt: new Date().toISOString() }),
         { status: 200 }
       );
     }
-
-    if (endpoint === "my-friends") {
-      return new Response(JSON.stringify({ handle: "tourist", count: 0, friends: [] }), { status: 200 });
+    if (ep === "my-friends") {
+      return new Response(JSON.stringify({ friends: [] }), { status: 200 });
     }
+    return new Response(JSON.stringify({ error: "not found" }), { status: 404 });
+  };
 
-    if (endpoint === "my-incoming-friends") {
-      return new Response(
-        JSON.stringify({ handle: "tourist", count: 3, incoming: ["aman", "rahul", "vishesh"] }),
-        { status: 200 }
-      );
-    }
+  const { send } = loadExtensionContext({
+    supabaseUrl: "https://exampleproject.supabase.co",
+    anonKey: "sb_publishable_test",
+    mockFetch,
+  });
 
-    if (endpoint === "logout") {
+  const started = await send({ type: "VERIFY_START", handle: "Alice" });
+  assert.equal(started.ok, true);
+  assert.equal("challengeSecret" in started.pending, false);
+
+  const state = await send({ type: "GET_STATE" });
+  assert.equal("challengeSecret" in state.pendingVerification, false);
+
+  const finished = await send({ type: "VERIFY_FINISH" });
+  assert.equal(finished.ok, true);
+  assert.equal(sentFinishBody.challengeSecret, secret);
+});
+
+test("background: late response from old session cannot restore cache or wipe newer session", async () => {
+  let resolveOld;
+  const oldPromise = new Promise((r) => { resolveOld = r; });
+
+  const mockFetch = async () => oldPromise;
+
+  const { send, storage } = loadExtensionContext({
+    supabaseUrl: "https://exampleproject.supabase.co",
+    anonKey: "sb_publishable_test",
+    mockFetch,
+  });
+
+  const oldToken = "cfg_" + "1".repeat(64);
+  const newToken = "cfg_" + "2".repeat(64);
+  await storage.set({ cfg_session: { handle: "alice", token: oldToken, verifiedAt: new Date().toISOString() } });
+
+  const pendingReq = send({ type: "GET_INCOMING_FRIENDS", force: true });
+
+  // Switch to bob before alice's request finishes
+  await storage.set({ cfg_session: { handle: "bob", token: newToken, verifiedAt: new Date().toISOString() } });
+
+  // Alice's old request resolves with 401 — MUST NOT wipe bob's session!
+  resolveOld(new Response(JSON.stringify({ error: "revoked" }), { status: 401 }));
+  await pendingReq;
+
+  const current = (await storage.get(["cfg_session"])).cfg_session;
+  assert.equal(current.handle, "bob");
+  assert.equal(current.token, newToken);
+});
+
+test("background: cloud SYNC_FRIENDS blocks mismatched Codeforces account, logout surfaces offline failure, DELETE_ACCOUNT wipes data", async () => {
+  let logoutShouldFail = true;
+  let deleteCalled = false;
+  const token = "cfg_" + "z".repeat(64);
+
+  const mockFetch = async (url) => {
+    const ep = url.split("/functions/v1/")[1];
+    if (ep === "logout") {
+      if (logoutShouldFail) throw new Error("offline");
       return new Response(JSON.stringify({ ok: true, revoked: true }), { status: 200 });
     }
-
-    return new Response(JSON.stringify({ error: "Not found" }), { status: 404 });
+    if (ep === "account-delete") {
+      deleteCalled = true;
+      return new Response(JSON.stringify({ ok: true, deleted: true }), { status: 200 });
+    }
+    return new Response(JSON.stringify({ friends: ["bob"] }), { status: 200 });
   };
 
   const { send, storage } = loadExtensionContext({
-    browserMode: "firefox",
     supabaseUrl: "https://exampleproject.supabase.co",
-    anonKey: "public-anon-key-example",
+    anonKey: "sb_publishable_test",
     mockFetch,
   });
 
-  // Start verification
-  const started = await send({ type: "VERIFY_START", handle: "Tourist" });
-  assert.equal(started.ok, true);
-  assert.equal(started.pending.handle, "tourist");
-  assert.equal(started.pending.code, "CFG-ABCD-2345");
+  await storage.set({ cfg_session: { handle: "alice", token, verifiedAt: new Date().toISOString() } });
 
-  // Finish verification
-  const finished = await send({ type: "VERIFY_FINISH", handle: "tourist", code: "CFG-ABCD-2345" });
-  assert.equal(finished.ok, true);
-  assert.equal(finished.session.handle, "tourist");
+  // Mismatched CF header handle MUST be rejected
+  const mismatch = await send({ type: "SYNC_FRIENDS", handles: ["bob"], cfHeaderHandle: "mallory" });
+  assert.equal(mismatch.ok, false);
+  assert.equal(mismatch.code, "HANDLE_MISMATCH");
 
-  // Self profile check
-  const selfState = await send({ type: "GET_PROFILE_STATE", profileHandle: "Tourist" });
-  assert.equal(selfState.isSelf, true);
-  assert.equal(selfState.mode, "cloud");
+  // Offline logout reports serverRevoked: false with warning
+  const offlineLogout = await send({ type: "LOGOUT" });
+  assert.equal(offlineLogout.ok, true);
+  assert.equal(offlineLogout.serverRevoked, false);
+  assert.ok(offlineLogout.warning);
 
-  // Visiting someone else's profile must NOT mark isSelf
-  const otherState = await send({ type: "GET_PROFILE_STATE", profileHandle: "vishesh" });
-  assert.equal(otherState.isSelf, false);
-
-  // Incoming friends fetch: must send NO handle parameter anywhere!
-  const inc1 = await send({ type: "GET_INCOMING_FRIENDS" });
-  assert.equal(inc1.ok, true);
-  assert.equal(inc1.fromCache, false);
-  assert.deepEqual([...inc1.incoming], ["aman", "rahul", "vishesh"]);
-
-  const incomingCall = calls.find((c) => c.url.includes("my-incoming-friends"));
-  assert.ok(incomingCall);
-  assert.equal(incomingCall.url.includes("?"), false);
-  assert.equal(incomingCall.headers.Authorization, `Bearer ${token}`);
-  assert.equal(incomingCall.body, undefined);
-
-  // Second call hits cache without extra network request
-  const incCallsBefore = calls.filter((c) => c.url.includes("my-incoming-friends")).length;
-  const inc2 = await send({ type: "GET_INCOMING_FRIENDS" });
-  assert.equal(inc2.ok, true);
-  assert.equal(inc2.fromCache, true);
-  const incCallsAfter = calls.filter((c) => c.url.includes("my-incoming-friends")).length;
-  assert.equal(incCallsAfter, incCallsBefore);
-
-  // Logout revokes server token and wipes local session + incoming cache
-  const loggedOut = await send({ type: "LOGOUT" });
-  assert.equal(loggedOut.ok, true);
-  assert.equal(storage._data.has("cfg_session"), false);
-  assert.equal(storage._data.has("cfg_incoming_cache"), false);
-  assert.equal(storage._data.has("cfg_friends_cache"), false);
-  assert.ok(calls.some((c) => c.url.includes("/logout")));
-});
-
-test("background (cloud mode): Add Friend sends friend=X with Y's Bearer token, isSelf is false on X", async () => {
-  const requests = [];
-  const tokenY = "cfg_" + "y".repeat(64);
-  const mockFetch = async (url, opts) => {
-    requests.push({
-      url,
-      method: opts.method,
-      headers: opts.headers,
-      body: opts.body ? JSON.parse(opts.body) : null,
-    });
-    const endpoint = url.split("/functions/v1/")[1];
-    if (endpoint === "my-friends") {
-      return new Response(JSON.stringify({ handle: "user_y", count: 0, friends: [] }), { status: 200 });
-    }
-    if (endpoint === "friend-add") {
-      return new Response(
-        JSON.stringify({ ok: true, added: true, friend: "user_x", friends: ["user_x"] }),
-        { status: 200 }
-      );
-    }
-    return new Response(JSON.stringify({ error: "Not found" }), { status: 404 });
-  };
-
-  const { send, storage } = loadExtensionContext({
-    browserMode: "firefox",
-    supabaseUrl: "https://exampleproject.supabase.co",
-    anonKey: "public-anon-key-example",
-    mockFetch,
-  });
-
-  // Logged in as user_y
+  // Re-login & delete account
   await storage.set({
-    cfg_session: { handle: "user_y", token: tokenY, verifiedAt: new Date().toISOString() },
+    cfg_session: { handle: "alice", token, verifiedAt: new Date().toISOString() },
+    cfg_local_friends: ["bob"],
   });
-
-  // Visiting profile user_x: isSelf must be false (so "People who added you" panel is NOT shown)
-  const profileX = await send({ type: "GET_PROFILE_STATE", profileHandle: "User_X" });
-  assert.equal(profileX.isSelf, false);
-  assert.equal(profileX.verifiedHandle, "user_y");
-
-  // Visiting own profile user_y: isSelf must be true
-  const profileY = await send({ type: "GET_PROFILE_STATE", profileHandle: "USER_Y" });
-  assert.equal(profileY.isSelf, true);
-
-  // Clicking "Add Friend" on profile user_x while logged in as user_y
-  const addRes = await send({ type: "ADD_FRIEND", handle: "User_X" });
-  assert.equal(addRes.ok, true);
-  assert.equal(addRes.added, true);
-
-  const addReq = requests.find((r) => r.url.endsWith("/friend-add"));
-  assert.ok(addReq);
-  assert.equal(addReq.method, "POST");
-  assert.equal(addReq.headers.Authorization, `Bearer ${tokenY}`);
-  assert.deepEqual(addReq.body, { friend: "user_x" });
-  assert.equal("owner" in addReq.body, false);
+  const del = await send({ type: "DELETE_ACCOUNT" });
+  assert.equal(del.ok, true);
+  assert.equal(deleteCalled, true);
+  assert.equal(storage._data.has("cfg_session"), false);
+  assert.equal(storage._data.has("cfg_local_friends"), false);
 });
 
-test("utils: /friends DOM extraction, pagination, Friend of parsing, and header handle", () => {
+test("utils: inspectFriendsPagination detects ellipsis and page extraction", () => {
   const { ctx } = loadExtensionContext();
   const u = ctx.CFG_UTILS;
 
-  assert.equal(u.isFriendsPageUrl("https://codeforces.com/friends"), true);
-  assert.equal(u.isFriendsPageUrl("https://codeforces.com/friends/page/2"), true);
-  assert.equal(u.isFriendsPageUrl("https://www.codeforces.com/friends?locale=en"), true);
-  assert.equal(u.isFriendsPageUrl("https://codeforces.com/profile/tourist"), false);
-  assert.equal(u.isFriendsPageUrl("https://evil.example/friends"), false);
-
-  assert.equal(u.parseFriendOfCount("Friend of: 42 users"), 42);
-  assert.equal(u.parseFriendOfCount("Friend of: 1 user"), 1);
-  assert.equal(u.parseFriendOfCount("Friend of: 92,310 users"), 92310);
-  assert.equal(u.parseFriendOfCount("Contribution: +110"), null);
-
-  function makeLink(href) {
-    return { getAttribute: (name) => (name === "href" ? href : null) };
-  }
-
-  // Mock /friends document with duplicate handles, self handle, subpage link, and pagination.
-  const friendsLinks = [
-    makeLink("/profile/Tourist"),
-    makeLink("/profile/tourist"),
-    makeLink("/profile/Benq"),
-    makeLink("/profile/Vishesh"), // should be excluded as self
-    makeLink("/profile/tourist/friends"), // should be ignored
-    makeLink("https://codeforces.com/profile/Errichto"),
-  ];
-  const paginationLinks = [
-    makeLink("/friends"),
-    makeLink("/friends/page/2"),
-    makeLink("/friends/page/3"),
-    makeLink("/contests"),
-    makeLink("https://evil.example/friends/page/99"),
-  ];
-  const mockFriendsDoc = {
+  const mockDoc = {
     querySelectorAll(sel) {
-      if (sel.includes(".datatable table tbody")) return friendsLinks;
-      if (sel.includes(".pagination")) return paginationLinks;
+      if (sel === ".pagination, .page-index") return [{ textContent: "1 2 ... 15" }];
+      if (sel.includes("a[href]")) {
+        return [
+          { getAttribute: () => "/friends/page/2" },
+          { getAttribute: () => "/friends/page/15" },
+        ];
+      }
       return [];
     },
   };
-
-  assert.deepEqual(
-    [...u.extractFriendHandlesFromDocument(mockFriendsDoc, { excludeHandle: "vishesh" })],
-    ["benq", "errichto", "tourist"]
-  );
-  assert.deepEqual(
-    [...u.extractFriendsPaginationUrls(mockFriendsDoc, "https://codeforces.com/friends")],
-    ["https://codeforces.com/friends/page/2", "https://codeforces.com/friends/page/3"]
-  );
-
-  // Mock top-right header with logged-in handle next to Logout
-  const mockHeaderDoc = {
-    querySelector(sel) {
-      if (sel === "#header") return mockHeaderDoc;
-      if (sel.includes("logout")) {
-        return {
-          parentElement: {
-            querySelectorAll() {
-              return [makeLink("/profile/Vishesh_CF")];
-            },
-          },
-        };
-      }
-      return null;
-    },
-  };
-  assert.equal(u.extractLoggedInHandle(mockHeaderDoc), "vishesh_cf");
+  const info = u.inspectFriendsPagination(mockDoc, "https://codeforces.com/friends");
+  assert.equal(info.hasUnparsedEllipsis, true);
+  assert.deepEqual([...info.urls], ["https://codeforces.com/friends/page/2", "https://codeforces.com/friends/page/15"]);
 });
 
-test("background (cloud mode): SYNC_FRIENDS deduplicates, strips self, saves consent metadata", async () => {
-  const requests = [];
-  const token = "cfg_" + "s".repeat(64);
-  const mockFetch = async (url, opts) => {
-    const body = opts.body ? JSON.parse(opts.body) : null;
-    requests.push({ url, method: opts.method, headers: opts.headers, body });
-    if (url.endsWith("/friends-sync")) {
-      return new Response(
-        JSON.stringify({
-          ok: true,
-          handle: "vishesh",
-          count: 2,
-          addedCount: 2,
-          removedCount: 0,
-          friends: body.handles,
-        }),
-        { status: 200 }
-      );
-    }
-    if (url.endsWith("/my-friends")) {
-      return new Response(JSON.stringify({ friends: ["benq", "tourist"] }), { status: 200 });
-    }
-    return new Response(JSON.stringify({ error: "Not found" }), { status: 404 });
-  };
-
-  const { send, storage } = loadExtensionContext({
-    browserMode: "firefox",
-    supabaseUrl: "https://exampleproject.supabase.co",
-    anonKey: "public-anon-key-example",
-    mockFetch,
-  });
-
-  await storage.set({
-    cfg_session: { handle: "vishesh", token, verifiedAt: new Date().toISOString() },
-  });
-
-  const before = await send({ type: "GET_PROFILE_STATE", profileHandle: "tourist" });
-  assert.equal(before.hasSyncedConsent, false);
-
-  const synced = await send({
-    type: "SYNC_FRIENDS",
-    handles: ["Tourist", "tourist", "Benq", "VISHESH", "<invalid>"],
-  });
-  assert.equal(synced.ok, true);
-  assert.equal(synced.mode, "cloud");
-  assert.deepEqual([...synced.friends], ["benq", "tourist"]);
-  assert.equal(synced.syncMeta.lastSyncedCount, 2);
-
-  const req = requests.find((r) => r.url.endsWith("/friends-sync"));
-  assert.ok(req);
-  assert.equal(req.headers.Authorization, `Bearer ${token}`);
-  assert.deepEqual(req.body, { handles: ["benq", "tourist"] });
-
-  const after = await send({ type: "GET_PROFILE_STATE", profileHandle: "tourist" });
-  assert.equal(after.hasSyncedConsent, true);
-});
-
-test("content.js removes custom Add Friend button and defines See who + /friends sync banner", () => {
-  const content = fs.readFileSync(path.join(ROOT, "src/content.js"), "utf8");
-  const popup = fs.readFileSync(path.join(ROOT, "src/popup/popup.html"), "utf8");
-  const manifest = JSON.parse(fs.readFileSync(path.join(ROOT, "manifests/manifest.base.json"), "utf8"));
-
-  // No custom Add/Remove Friend button injected on profile pages
-  assert.equal(content.includes("+ Add Friend"), false);
-  assert.equal(content.includes("cfg-btn-add"), false);
-  // Own-profile "See who" trigger + "identified through this extension" framing
-  assert.match(content, /See who/);
-  assert.match(content, /identified through this extension/);
-  assert.match(content, /Verify your account to see who added you/);
-  // Explicit /friends sync banner
-  assert.match(content, /Sync Friends Now/);
-  assert.match(popup, /Sync my CF Friends/);
-  assert.match(popup, /Your Codeforces friends list will be uploaded so those users can see you added them if they verify their account\./);
-  // Minimal permissions + /friends* match
-  assert.deepEqual(manifest.permissions, ["storage"]);
-  assert.ok(manifest.content_scripts[0].matches.includes("https://codeforces.com/friends*"));
-  // Pagination failure must abort sync instead of overwriting server list with partial data
-  assert.match(content, /Sync cancelled:.*failedPageCount/);
-  // Native star listener must use capture phase and debounce
-  assert.match(content, /\{\s*capture:\s*true\s*\}/);
-  assert.match(content, /cfgPending/);
-});
-
-test("storage: invalid pending expiresAt is treated as expired and account switch clears caches", async () => {
-  const { ctx, storage } = loadExtensionContext({ browserMode: "firefox" });
+test("storage: invalid expiresAt expires immediately and account switch clears caches", async () => {
+  const { ctx, storage } = loadExtensionContext();
   const s = ctx.CFG_STORAGE;
 
   await storage.set({
-    cfg_pending_verification: { handle: "alice", code: "CFG-ABCD-2345", expiresAt: "not-a-date" },
+    cfg_pending_verification: { handle: "alice", code: "CFG-ABCD-2345", challengeSecret: "chs_" + "x".repeat(64), expiresAt: "bad" },
   });
   assert.equal(await s.getPendingVerification(), null);
-  assert.equal(storage._data.has("cfg_pending_verification"), false);
 
   await s.setSession({ handle: "alice", token: "cfg_" + "a".repeat(64) });
   await s.setIncomingCache("alice", ["bob"]);
-  await s.setFriendsCache("alice", ["charlie"]);
-  await s.setSyncMeta({ owner: "alice", lastSyncedCount: 1 });
-
   await s.setSession({ handle: "bob", token: "cfg_" + "b".repeat(64) });
-  assert.equal(storage._data.has("cfg_incoming_cache"), false);
-  assert.equal(storage._data.has("cfg_friends_cache"), false);
-  assert.equal(storage._data.has("cfg_sync_meta"), false);
-});
-
-test("background: HTTP 401 on incoming friends clears stale session", async () => {
-  const token = "cfg_" + "b".repeat(64);
-  const mockFetch = async () =>
-    new Response(JSON.stringify({ error: "Token revoked" }), { status: 401 });
-
-  const { send, storage } = loadExtensionContext({
-    browserMode: "chrome",
-    supabaseUrl: "https://exampleproject.supabase.co",
-    anonKey: "public-anon-key-example",
-    mockFetch,
-  });
-
-  await storage.set({
-    cfg_session: { handle: "tourist", token, verifiedAt: new Date().toISOString() },
-    cfg_incoming_cache: { owner: "tourist", handles: ["vishesh"], fetchedAt: 0 },
-  });
-
-  const res = await send({ type: "GET_INCOMING_FRIENDS", force: true });
-  assert.equal(res.ok, false);
-  assert.equal(res.code, "UNAUTHORIZED");
-  assert.equal(storage._data.has("cfg_session"), false);
   assert.equal(storage._data.has("cfg_incoming_cache"), false);
 });

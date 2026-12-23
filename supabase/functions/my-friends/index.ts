@@ -2,13 +2,21 @@
  * GET /my-friends
  * Requires: Authorization: Bearer <token>
  *
- * Returns the authenticated user's OWN outgoing friend list
- * (`WHERE owner = authenticated_user.handle`).
+ * Paginates beyond Supabase's default 1,000-row cap safely.
  */
-import { handlePreflight, jsonResponse, errorResponse } from "../_shared/cors.ts";
+import {
+  handlePreflight,
+  jsonResponse,
+  errorResponse,
+  authFailureResponse,
+  rateLimitFailureResponse,
+} from "../_shared/cors.ts";
 import { getAdminClient } from "../_shared/db.ts";
 import { authenticateRequest } from "../_shared/auth.ts";
-import { checkRateLimit } from "../_shared/rate-limit.ts";
+import { checkRateLimitStatus } from "../_shared/rate-limit.ts";
+
+const PAGE_SIZE = 1000;
+const MAX_ROWS = 10000;
 
 Deno.serve(async (req: Request) => {
   const preflight = handlePreflight(req);
@@ -19,28 +27,36 @@ Deno.serve(async (req: Request) => {
   }
 
   const db = getAdminClient();
-  const authUser = await authenticateRequest(req, db);
-  if (!authUser) {
-    return errorResponse("Authentication required. Please verify your Codeforces account.", 401);
+  const authResult = await authenticateRequest(req, db);
+  if (authResult.status !== "ok") {
+    return authFailureResponse(authResult);
+  }
+  const authUser = authResult.user;
+
+  const limit = await checkRateLimitStatus(db, `my-friends:${authUser.handle}`, 60, 60);
+  if (limit !== "ok") {
+    return rateLimitFailureResponse(limit);
   }
 
-  const allowed = await checkRateLimit(db, `my-friends:${authUser.handle}`, 60, 60);
-  if (!allowed) {
-    return errorResponse("Too many requests. Please slow down.", 429);
+  const friends: string[] = [];
+  for (let offset = 0; offset < MAX_ROWS; offset += PAGE_SIZE) {
+    const { data: rows, error } = await db
+      .from("friendships")
+      .select("friend")
+      .eq("owner", authUser.handle)
+      .order("friend", { ascending: true })
+      .range(offset, offset + PAGE_SIZE - 1);
+
+    if (error) {
+      console.error("my-friends db error:", error.message);
+      return errorResponse("Could not load friend list.", 500);
+    }
+
+    if (!rows || rows.length === 0) break;
+    for (const r of rows) friends.push(r.friend);
+    if (rows.length < PAGE_SIZE) break;
   }
 
-  const { data: rows, error } = await db
-    .from("friendships")
-    .select("friend")
-    .eq("owner", authUser.handle)
-    .order("friend", { ascending: true });
-
-  if (error) {
-    console.error("my-friends db error:", error.message);
-    return errorResponse("Could not load friend list.", 500);
-  }
-
-  const friends = (rows || []).map((r) => r.friend);
   return jsonResponse({
     handle: authUser.handle,
     count: friends.length,
