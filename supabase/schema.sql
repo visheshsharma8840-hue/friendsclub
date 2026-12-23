@@ -17,11 +17,16 @@
 
 -- 1. Verified users table
 CREATE TABLE IF NOT EXISTS public.users (
-  handle      TEXT PRIMARY KEY CHECK (handle ~ '^[a-z0-9_.-]{3,24}$'),
-  token_hash  TEXT UNIQUE,
-  verified_at TIMESTAMPTZ,
-  created_at  TIMESTAMPTZ NOT NULL DEFAULT now()
+  handle                    TEXT PRIMARY KEY CHECK (handle ~ '^[a-z0-9_.-]{3,24}$'),
+  token_hash                TEXT UNIQUE,
+  verified_at               TIMESTAMPTZ,
+  registration_time_seconds BIGINT,
+  created_at                TIMESTAMPTZ NOT NULL DEFAULT now()
 );
+
+-- Safe migration for existing databases created before registration_time_seconds existed.
+ALTER TABLE public.users
+  ADD COLUMN IF NOT EXISTS registration_time_seconds BIGINT;
 
 -- 2. Directed friendship graph: owner added friend
 CREATE TABLE IF NOT EXISTS public.friendships (
@@ -160,6 +165,61 @@ $$;
 REVOKE ALL ON FUNCTION public.sync_user_friends(TEXT, TEXT[]) FROM PUBLIC;
 REVOKE ALL ON FUNCTION public.sync_user_friends(TEXT, TEXT[]) FROM anon, authenticated;
 GRANT EXECUTE ON FUNCTION public.sync_user_friends(TEXT, TEXT[]) TO service_role;
+
+-- Atomic challenge attempt increment (prevents parallel brute-force race).
+-- Returns the new attempt count, or NULL if no active challenge exists.
+CREATE OR REPLACE FUNCTION public.increment_challenge_attempt(
+  p_handle TEXT
+)
+RETURNS INTEGER
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public
+AS $$
+DECLARE
+  v_attempts INTEGER;
+BEGIN
+  UPDATE public.verification_challenges
+     SET attempts = attempts + 1
+   WHERE handle = lower(btrim(p_handle))
+     AND expires_at > now()
+  RETURNING attempts INTO v_attempts;
+
+  RETURN v_attempts;
+END;
+$$;
+
+REVOKE ALL ON FUNCTION public.increment_challenge_attempt(TEXT) FROM PUBLIC;
+REVOKE ALL ON FUNCTION public.increment_challenge_attempt(TEXT) FROM anon, authenticated;
+GRANT EXECUTE ON FUNCTION public.increment_challenge_attempt(TEXT) TO service_role;
+
+-- Atomic single-use challenge consumption (DELETE ... RETURNING).
+-- Guarantees at most one concurrent verify-finish request can redeem a code.
+CREATE OR REPLACE FUNCTION public.consume_verification_challenge(
+  p_handle    TEXT,
+  p_code_hash TEXT
+)
+RETURNS BOOLEAN
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public
+AS $$
+DECLARE
+  v_deleted TEXT;
+BEGIN
+  DELETE FROM public.verification_challenges
+   WHERE handle = lower(btrim(p_handle))
+     AND code_hash = p_code_hash
+     AND expires_at > now()
+  RETURNING handle INTO v_deleted;
+
+  RETURN v_deleted IS NOT NULL;
+END;
+$$;
+
+REVOKE ALL ON FUNCTION public.consume_verification_challenge(TEXT, TEXT) FROM PUBLIC;
+REVOKE ALL ON FUNCTION public.consume_verification_challenge(TEXT, TEXT) FROM anon, authenticated;
+GRANT EXECUTE ON FUNCTION public.consume_verification_challenge(TEXT, TEXT) TO service_role;
 
 -- Optional maintenance helper to clear expired challenges and old rate-limit rows.
 CREATE OR REPLACE FUNCTION public.cleanup_expired_state()

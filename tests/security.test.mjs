@@ -404,3 +404,39 @@ test("cross-browser manifests have minimal permissions and valid browser-specifi
   assert.equal(ch.background?.service_worker, "background.js");
   assert.equal(ch.background?.scripts, undefined);
 });
+
+test("security audit fixes: proxy-safe IP, body size cap, fail-closed rate limits, atomic challenge RPCs", () => {
+  const sql = read("supabase/schema.sql");
+  assert.match(sql, /registration_time_seconds\s+BIGINT/i);
+  assert.match(sql, /CREATE OR REPLACE FUNCTION public\.increment_challenge_attempt\(/i);
+  assert.match(sql, /CREATE OR REPLACE FUNCTION public\.consume_verification_challenge\(/i);
+  assert.match(sql, /REVOKE ALL ON FUNCTION public\.increment_challenge_attempt\(TEXT\) FROM anon, authenticated/i);
+  assert.match(sql, /REVOKE ALL ON FUNCTION public\.consume_verification_challenge\(TEXT, TEXT\) FROM anon, authenticated/i);
+
+  const validation = read("supabase/functions/_shared/validation.ts");
+  assert.match(validation, /MAX_BODY_BYTES/);
+  assert.match(validation, /req\.headers\.get\("cf-connecting-ip"\)/);
+  assert.equal(/forwarded\.split\(","\)\[0\]/.test(validation), false, "Must not trust leftmost X-Forwarded-For");
+
+  const rateLimit = read("supabase/functions/_shared/rate-limit.ts");
+  assert.match(rateLimit, /options\.failClosed\s*\?\s*false\s*:\s*true/);
+
+  const startCode = read("supabase/functions/verify-start/index.ts");
+  assert.match(startCode, /failClosed:\s*true/);
+  assert.match(startCode, /canonicalHandle\s*&&\s*canonicalHandle\s*!==\s*handle/);
+
+  const finishCode = read("supabase/functions/verify-finish/index.ts");
+  assert.match(finishCode, /failClosed:\s*true/);
+  assert.match(finishCode, /increment_challenge_attempt/);
+  assert.match(finishCode, /consume_verification_challenge/);
+  assert.match(finishCode, /canonicalHandle\s*&&\s*canonicalHandle\s*!==\s*handle/);
+  assert.match(finishCode, /prevRegTime\s*!==\s*null\s*&&\s*prevRegTime\s*!==\s*currentRegTime/);
+  assert.match(finishCode, /owner\.eq\.\$\{handle\},friend\.eq\.\$\{handle\}/);
+  assert.match(finishCode, /ABCDEFGHJKLMNPQRSTUVWXYZ23456789/);
+
+  const addCode = read("supabase/functions/friend-add/index.ts");
+  assert.match(addCode, /existingCount\s*>=\s*1000/);
+
+  const logoutCode = read("supabase/functions/logout/index.ts");
+  assert.match(logoutCode, /\.eq\("token_hash",\s*tokenHash\)/);
+});

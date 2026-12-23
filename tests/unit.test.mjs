@@ -527,6 +527,32 @@ test("content.js removes custom Add Friend button and defines See who + /friends
   // Minimal permissions + /friends* match
   assert.deepEqual(manifest.permissions, ["storage"]);
   assert.ok(manifest.content_scripts[0].matches.includes("https://codeforces.com/friends*"));
+  // Pagination failure must abort sync instead of overwriting server list with partial data
+  assert.match(content, /Sync cancelled:.*failedPageCount/);
+  // Native star listener must use capture phase and debounce
+  assert.match(content, /\{\s*capture:\s*true\s*\}/);
+  assert.match(content, /cfgPending/);
+});
+
+test("storage: invalid pending expiresAt is treated as expired and account switch clears caches", async () => {
+  const { ctx, storage } = loadExtensionContext({ browserMode: "firefox" });
+  const s = ctx.CFG_STORAGE;
+
+  await storage.set({
+    cfg_pending_verification: { handle: "alice", code: "CFG-ABCD-2345", expiresAt: "not-a-date" },
+  });
+  assert.equal(await s.getPendingVerification(), null);
+  assert.equal(storage._data.has("cfg_pending_verification"), false);
+
+  await s.setSession({ handle: "alice", token: "cfg_" + "a".repeat(64) });
+  await s.setIncomingCache("alice", ["bob"]);
+  await s.setFriendsCache("alice", ["charlie"]);
+  await s.setSyncMeta({ owner: "alice", lastSyncedCount: 1 });
+
+  await s.setSession({ handle: "bob", token: "cfg_" + "b".repeat(64) });
+  assert.equal(storage._data.has("cfg_incoming_cache"), false);
+  assert.equal(storage._data.has("cfg_friends_cache"), false);
+  assert.equal(storage._data.has("cfg_sync_meta"), false);
 });
 
 test("background: HTTP 401 on incoming friends clears stale session", async () => {

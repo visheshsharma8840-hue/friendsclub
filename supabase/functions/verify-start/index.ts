@@ -43,18 +43,28 @@ Deno.serve(async (req: Request) => {
   const db = getAdminClient();
   const ip = getClientIp(req);
 
-  const ipAllowed = await checkRateLimit(db, `verify-start:ip:${ip}`, 10, 600);
-  const handleAllowed = await checkRateLimit(db, `verify-start:handle:${handle}`, 5, 600);
+  const ipAllowed = await checkRateLimit(db, `verify-start:ip:${ip}`, 10, 600, { failClosed: true });
+  const handleAllowed = await checkRateLimit(db, `verify-start:handle:${handle}`, 5, 600, { failClosed: true });
   if (!ipAllowed || !handleAllowed) {
     return errorResponse("Too many verification requests. Please wait a few minutes.", 429);
   }
 
   // Confirm the handle actually exists on Codeforces before creating a challenge.
+  let cfUser;
   try {
-    await fetchCodeforcesUser(handle);
+    cfUser = await fetchCodeforcesUser(handle);
   } catch (err) {
     const status = (err as Error & { status?: number }).status === 404 ? 404 : 502;
     return errorResponse(err instanceof Error ? err.message : "Codeforces lookup failed.", status);
+  }
+
+  // Reject stale renamed handles (Codeforces API redirects to the current handle).
+  const canonicalHandle = normalizeHandle(cfUser.handle);
+  if (canonicalHandle && canonicalHandle !== handle) {
+    return errorResponse(
+      `This handle now redirects to "${cfUser.handle}". Please verify using your current handle.`,
+      400
+    );
   }
 
   const code = generateVerificationCode();

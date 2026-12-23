@@ -6,11 +6,15 @@
  * official Codeforces API and checking whether `organization` or `firstName`
  * exactly matches the active challenge code (trimmed).
  *
- * On success:
- * - Deletes the used challenge (prevents replay attacks)
- * - Generates a fresh 256-bit random session token
- * - Stores ONLY the SHA-256 hash in public.users
- * - Returns the plaintext token once to the client
+ * Security guarantees:
+ * - Fail-closed IP rate limiting
+ * - Atomic attempt counter increment (blocks parallel brute-force races)
+ * - Rejects renamed/redirected stale handles (canonicalHandle !== handle)
+ * - Atomic single-use challenge consumption (DELETE ... RETURNING) BEFORE
+ *   issuing/rotating a session token
+ * - Detects re-registered released handles via registration_time_seconds and
+ *   wipes prior friendships so a new owner never inherits private incoming data
+ * - Stores ONLY the SHA-256 hash of the new 256-bit random session token
  */
 import { handlePreflight, jsonResponse, errorResponse } from "../_shared/cors.ts";
 import { getAdminClient } from "../_shared/db.ts";
@@ -25,6 +29,7 @@ import {
 } from "../_shared/validation.ts";
 
 const MAX_ATTEMPTS = 5;
+const CODE_REGEX = /^CFG-[ABCDEFGHJKLMNPQRSTUVWXYZ23456789]{4}-[ABCDEFGHJKLMNPQRSTUVWXYZ23456789]{4}$/;
 
 Deno.serve(async (req: Request) => {
   const preflight = handlePreflight(req);
@@ -45,14 +50,14 @@ Deno.serve(async (req: Request) => {
   if (!isValidHandle(handle)) {
     return errorResponse("Invalid Codeforces handle.", 400);
   }
-  if (!/^CFG-[A-Z0-9]{4}-[A-Z0-9]{4}$/.test(code)) {
+  if (!CODE_REGEX.test(code)) {
     return errorResponse("Invalid verification code format.", 400);
   }
 
   const db = getAdminClient();
   const ip = getClientIp(req);
 
-  const ipAllowed = await checkRateLimit(db, `verify-finish:ip:${ip}`, 15, 600);
+  const ipAllowed = await checkRateLimit(db, `verify-finish:ip:${ip}`, 15, 600, { failClosed: true });
   if (!ipAllowed) {
     return errorResponse("Too many verification attempts. Please wait a few minutes.", 429);
   }
@@ -77,16 +82,24 @@ Deno.serve(async (req: Request) => {
     return errorResponse("Verification challenge expired. Please request a new code.", 400);
   }
 
-  if (challenge.attempts >= MAX_ATTEMPTS) {
+  // Atomically increment attempt counter to prevent parallel brute-force bypasses.
+  const { data: newAttempts, error: attemptError } = await db.rpc("increment_challenge_attempt", {
+    p_handle: handle,
+  });
+
+  if (attemptError) {
+    console.error("increment_challenge_attempt rpc error:", attemptError.message);
+    return errorResponse("Could not process verification attempt.", 500);
+  }
+
+  if (newAttempts === null || typeof newAttempts !== "number") {
+    return errorResponse("Verification challenge expired or was already used. Start again.", 400);
+  }
+
+  if (newAttempts > MAX_ATTEMPTS) {
     await db.from("verification_challenges").delete().eq("handle", handle);
     return errorResponse("Too many failed attempts. Please request a new code.", 429);
   }
-
-  // Track every attempt against this challenge.
-  await db
-    .from("verification_challenges")
-    .update({ attempts: challenge.attempts + 1 })
-    .eq("handle", handle);
 
   const submittedHash = await sha256Hex(code);
   if (!constantTimeEqual(submittedHash, challenge.code_hash)) {
@@ -102,6 +115,15 @@ Deno.serve(async (req: Request) => {
     return errorResponse(err instanceof Error ? err.message : "Codeforces lookup failed.", status);
   }
 
+  // Reject stale renamed handles (Codeforces API redirects to the current handle).
+  const canonicalHandle = normalizeHandle(cfUser.handle);
+  if (canonicalHandle && canonicalHandle !== handle) {
+    return errorResponse(
+      `This handle now redirects to "${cfUser.handle}". Please verify using your current handle.`,
+      400
+    );
+  }
+
   const orgValue = (cfUser.organization || "").trim();
   const firstNameValue = (cfUser.firstName || "").trim();
 
@@ -110,6 +132,47 @@ Deno.serve(async (req: Request) => {
       `Code not found yet on ${handle}'s profile. Set Organization or First Name (English) to "${code}" in Codeforces Social Settings, save, and try again.`,
       400
     );
+  }
+
+  // Atomically consume the challenge BEFORE minting/rotating the session token.
+  // Guarantees strictly single-use even if two verify-finish requests race.
+  const { data: consumed, error: consumeError } = await db.rpc("consume_verification_challenge", {
+    p_handle: handle,
+    p_code_hash: submittedHash,
+  });
+
+  if (consumeError) {
+    console.error("consume_verification_challenge rpc error:", consumeError.message);
+    return errorResponse("Could not finalize verification challenge.", 500);
+  }
+
+  if (!consumed) {
+    return errorResponse("Verification challenge expired or was already used. Start again.", 400);
+  }
+
+  // Protect against a released handle being re-registered by someone else.
+  const currentRegTime =
+    typeof cfUser.registrationTimeSeconds === "number" &&
+    Number.isFinite(cfUser.registrationTimeSeconds)
+      ? Math.floor(cfUser.registrationTimeSeconds)
+      : null;
+
+  if (currentRegTime !== null) {
+    const { data: existingUser } = await db
+      .from("users")
+      .select("registration_time_seconds")
+      .eq("handle", handle)
+      .maybeSingle();
+
+    const prevRegTime =
+      existingUser && existingUser.registration_time_seconds !== null
+        ? Number(existingUser.registration_time_seconds)
+        : null;
+
+    if (prevRegTime !== null && prevRegTime !== currentRegTime) {
+      // Different Codeforces account now owns this handle: wipe old private graph!
+      await db.from("friendships").delete().or(`owner.eq.${handle},friend.eq.${handle}`);
+    }
   }
 
   // Issue a new opaque CSPRNG token and store ONLY its SHA-256 hash.
@@ -124,6 +187,7 @@ Deno.serve(async (req: Request) => {
         handle,
         token_hash: tokenHash,
         verified_at: verifiedAt,
+        registration_time_seconds: currentRegTime,
       },
       { onConflict: "handle" }
     );
@@ -132,9 +196,6 @@ Deno.serve(async (req: Request) => {
     console.error("verify-finish user upsert error:", userError.message);
     return errorResponse("Could not save verified account.", 500);
   }
-
-  // Consume the challenge so it cannot be replayed.
-  await db.from("verification_challenges").delete().eq("handle", handle);
 
   return jsonResponse({
     handle,

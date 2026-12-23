@@ -117,9 +117,18 @@
       await clearSession();
       return;
     }
+    const nextHandle = norm(session.handle);
+    const prev = await getSession();
+    if (prev && prev.handle !== nextHandle) {
+      await getStore().remove([
+        KEYS.FRIENDS_CACHE,
+        KEYS.INCOMING_CACHE,
+        KEYS.SYNC_META,
+      ]);
+    }
     await getStore().set({
       [KEYS.SESSION]: {
-        handle: norm(session.handle),
+        handle: nextHandle,
         token: session.token,
         verifiedAt: session.verifiedAt || new Date().toISOString(),
       },
@@ -143,7 +152,7 @@
     const pending = data[KEYS.PENDING_VERIFICATION];
     if (!pending || !pending.code || !pending.handle) return null;
     const expiresMs = Date.parse(pending.expiresAt);
-    if (Number.isFinite(expiresMs) && Date.now() >= expiresMs) {
+    if (!Number.isFinite(expiresMs) || Date.now() >= expiresMs) {
       await clearPendingVerification();
       return null;
     }

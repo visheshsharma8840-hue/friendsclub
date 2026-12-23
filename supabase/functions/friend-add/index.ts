@@ -47,6 +47,21 @@ Deno.serve(async (req: Request) => {
     return errorResponse("You cannot add yourself as a friend.", 400);
   }
 
+  // Enforce the same 1,000-friend cap as /friends-sync to prevent unbounded inserts.
+  const { count: existingCount, error: countError } = await db
+    .from("friendships")
+    .select("friend", { count: "exact", head: true })
+    .eq("owner", authUser.handle);
+
+  if (countError) {
+    console.error("friend-add count error:", countError.message);
+    return errorResponse("Could not verify friend limit.", 500);
+  }
+
+  if (typeof existingCount === "number" && existingCount >= 1000) {
+    return errorResponse("Maximum friend limit (1000) reached.", 400);
+  }
+
   // Insert with ignoreDuplicates so duplicate adds never throw errors.
   const { data: inserted, error: insertError } = await db
     .from("friendships")

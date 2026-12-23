@@ -1,6 +1,6 @@
 {
   "name": "cf-friend-graph",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "description": "Cross-browser Web Extension for Codeforces friends with private owner-only incoming friend lists.",
   "private": true,
   "type": "module",

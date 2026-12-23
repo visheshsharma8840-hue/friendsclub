@@ -196,10 +196,18 @@
     );
   }
 
-  function renderVerifyPrompt(root, cloudConfigured) {
-    const guideText = cloudConfigured
-      ? "Click the Friend'sClub icon in your browser toolbar and verify your handle to view who added you."
-      : "Configure Supabase in src/lib/config.js, then open the extension popup to verify your Codeforces account.";
+  function renderVerifyPrompt(root, state) {
+    const cloudConfigured = typeof state === "boolean" ? state : Boolean(state && state.cloudConfigured);
+    const verifiedHandle = typeof state === "object" && state ? state.verifiedHandle : null;
+
+    let guideText;
+    if (!cloudConfigured) {
+      guideText = "Configure Supabase in src/lib/config.js, then open the extension popup to verify your Codeforces account.";
+    } else if (verifiedHandle && currentProfileHandle && verifiedHandle !== currentProfileHandle) {
+      guideText = `You are currently verified as ${verifiedHandle}. Log out in the Friend'sClub popup and verify ${currentProfileHandle} to view who added this profile.`;
+    } else {
+      guideText = "Click the Friend'sClub icon in your browser toolbar and verify your handle to view who added you.";
+    }
 
     const guideMsg = utils.createEl("div", {
       className: "cfg-meta-time",
@@ -209,7 +217,9 @@
     const verifyBtn = utils.createEl("button", {
       className: "cfg-btn cfg-btn-primary",
       attrs: { type: "button" },
-      text: "Verify your account to see who added you",
+      text: verifiedHandle && currentProfileHandle && verifiedHandle !== currentProfileHandle
+        ? `Switch account to ${currentProfileHandle}`
+        : "Verify your account to see who added you",
       on: {
         click: () => {
           guideMsg.textContent = guideText;
@@ -376,7 +386,7 @@
       if (state.mode === "cloud" && state.isSelf) {
         await loadIncomingPanel(friendOfItem, false);
       } else {
-        renderVerifyPrompt(root, Boolean(state.cloudConfigured));
+        renderVerifyPrompt(root, state);
       }
     };
 
@@ -400,6 +410,9 @@
       if (star.dataset) star.dataset.cfgBound = "1";
 
       star.addEventListener("click", () => {
+        if (star.dataset && star.dataset.cfgPending === "1") return;
+        if (star.dataset) star.dataset.cfgPending = "1";
+
         const cls = (star.className || "").toLowerCase();
         const isCurrentlyRemove = cls.includes("removefriend");
         const messageType = isCurrentlyRemove ? "REMOVE_FRIEND" : "ADD_FRIEND";
@@ -418,8 +431,13 @@
           })
           .catch(() => {
             // Silent fail: user can always re-sync from /friends.
+          })
+          .finally(() => {
+            setTimeout(() => {
+              if (star.dataset) delete star.dataset.cfgPending;
+            }, 600);
           });
-      });
+      }, { capture: true });
     }
   }
 
@@ -467,7 +485,7 @@
       if (state.mode === "cloud" && state.isSelf) {
         await loadIncomingPanel(friendOfItem, false);
       } else {
-        renderVerifyPrompt(root, Boolean(state.cloudConfigured));
+        renderVerifyPrompt(root, state);
       }
     }
   }
@@ -560,6 +578,12 @@
           statusLine.textContent = msg;
         });
 
+        if (collected.failedPageCount > 0) {
+          throw new Error(
+            `Sync cancelled: ${collected.failedPageCount} paginated page(s) could not be fetched. Your existing synced list was left unchanged — please retry.`
+          );
+        }
+
         if (collected.handles.length > utils.MAX_SYNC_HANDLES) {
           throw new Error(
             `Found ${collected.handles.length} handles, which exceeds the ${utils.MAX_SYNC_HANDLES}-handle sync limit.`
@@ -579,15 +603,9 @@
         }
 
         const summary = `Synced ${result.count} friend(s) (+${result.addedCount}, -${result.removedCount})`;
-        if (collected.failedPageCount > 0) {
-          statusLine.className = "cfg-sync-status cfg-sync-status-warning";
-          statusLine.textContent = `${summary}. Warning: ${collected.failedPageCount} paginated page(s) could not be fetched.`;
-          showToast("Sync completed with warnings on pagination.", "info");
-        } else {
-          statusLine.className = "cfg-sync-status cfg-sync-status-success";
-          statusLine.textContent = `${summary} (${result.mode === "cloud" ? "cloud" : "local"}).`;
-          showToast(`Synced ${result.count} Codeforces friend(s)!`, "success");
-        }
+        statusLine.className = "cfg-sync-status cfg-sync-status-success";
+        statusLine.textContent = `${summary} (${result.mode === "cloud" ? "cloud" : "local"}).`;
+        showToast(`Synced ${result.count} Codeforces friend(s)!`, "success");
       } catch (err) {
         statusLine.className = "cfg-sync-status cfg-sync-status-error";
         statusLine.textContent = err.message || "Could not sync friends.";

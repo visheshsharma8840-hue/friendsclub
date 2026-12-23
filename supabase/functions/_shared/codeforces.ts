@@ -10,6 +10,7 @@ export interface CodeforcesUser {
   firstName?: string;
   lastName?: string;
   organization?: string;
+  registrationTimeSeconds?: number;
 }
 
 export async function fetchCodeforcesUser(handle: string): Promise<CodeforcesUser> {
