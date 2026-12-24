@@ -208,16 +208,37 @@ Deno.serve(async (req: Request) => {
     }
   }
 
+  // On every successful verification with a known registration time, remove
+  // any incoming friendships created before this account existed — even if
+  // there was no earlier user row for this handle.
+  if (currentRegTime !== null) {
+    const { error: staleErr } = await db.rpc("cleanup_stale_incoming_friendships", {
+      p_handle: handle,
+      p_reg_time_seconds: currentRegTime,
+    });
+    if (staleErr) {
+      console.error("cleanup_stale_incoming_friendships rpc error:", staleErr.message);
+      return errorResponse("Could not safely verify incoming friendships.", 500);
+    }
+  }
+
   const nowIso = new Date().toISOString();
   const expiresAt = new Date(Date.now() + SESSION_TTL_MS).toISOString();
 
+  // Never overwrite a stored non-null registration_time_seconds with null.
+  const userUpsert: Record<string, unknown> = {
+    handle,
+    verified_at: nowIso,
+    reg_checked_at: nowIso,
+  };
+  if (currentRegTime !== null) {
+    userUpsert.registration_time_seconds = currentRegTime;
+  } else if (prevRegTime === null) {
+    userUpsert.registration_time_seconds = null;
+  }
+
   const { error: userError } = await db.from("users").upsert(
-    {
-      handle,
-      verified_at: nowIso,
-      registration_time_seconds: currentRegTime,
-      reg_checked_at: nowIso,
-    },
+    userUpsert,
     { onConflict: "handle" }
   );
 

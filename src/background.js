@@ -138,6 +138,9 @@ if (typeof importScripts === "function" && typeof globalThis.CFG_BROWSER === "un
           version: browserApi.runtime.getVersion(),
           socialSettingsUrl: config.CODEFORCES_SOCIAL_SETTINGS_URL,
           friendsPageUrl: "https://codeforces.com/friends",
+          storeUrl: utils.STORE_URL,
+          consentMainText: mode === "cloud" ? utils.SYNC_CONSENT_MAIN : utils.LOCAL_SYNC_NOTICE_TEXT,
+          consentSubText: mode === "cloud" ? utils.SYNC_CONSENT_SUB : "",
           consentText: mode === "cloud" ? utils.SYNC_CONSENT_TEXT : utils.LOCAL_SYNC_NOTICE_TEXT,
         };
       }
@@ -168,6 +171,9 @@ if (typeof importScripts === "function" && typeof globalThis.CFG_BROWSER === "un
       version: browserApi.runtime.getVersion(),
       socialSettingsUrl: config.CODEFORCES_SOCIAL_SETTINGS_URL,
       friendsPageUrl: "https://codeforces.com/friends",
+      storeUrl: utils.STORE_URL,
+      consentMainText: activeMode === "cloud" ? utils.SYNC_CONSENT_MAIN : utils.LOCAL_SYNC_NOTICE_TEXT,
+      consentSubText: activeMode === "cloud" ? utils.SYNC_CONSENT_SUB : "",
       consentText: activeMode === "cloud" ? utils.SYNC_CONSENT_TEXT : utils.LOCAL_SYNC_NOTICE_TEXT,
     };
   }
@@ -244,8 +250,8 @@ if (typeof importScripts === "function" && typeof globalThis.CFG_BROWSER === "un
         ok: false,
         code: "HANDLE_MISMATCH",
         error: cfHeaderHandle
-          ? `Account mismatch: you are logged into Codeforces as "${cfHeaderHandle}", but verified in Friend'sClub as "${session.handle}". Switch accounts before syncing.`
-          : `Could not confirm which Codeforces account is logged in. Please log in to Codeforces as "${session.handle}" and retry.`,
+          ? `You are logged into Codeforces as "${cfHeaderHandle}", but verified as "${session.handle}". Switch accounts before syncing.`
+          : `Could not confirm your Codeforces login. Sign in as "${session.handle}" and retry.`,
       };
     }
 
@@ -303,7 +309,7 @@ if (typeof importScripts === "function" && typeof globalThis.CFG_BROWSER === "un
           return {
             ok: false,
             code: "UNAUTHORIZED",
-            error: "Your session expired. Please verify your account again.",
+            error: "Your session expired. Please verify again.",
           };
         }
         return { ok: false, code: error.code || "API_ERROR", error: error.message };
@@ -338,6 +344,41 @@ if (typeof importScripts === "function" && typeof globalThis.CFG_BROWSER === "un
     };
   }
 
+  async function validateStarAction(message, session, cloudMode) {
+    if (!message || message.source !== "star") return null;
+    if (!cloudMode || !session) {
+      return {
+        ok: false,
+        code: "UNAUTHORIZED",
+        error: "Verify your handle before using star sync.",
+      };
+    }
+    const cfHeaderHandle = utils.normalizeHandle(message.cfHeaderHandle || "");
+    if (!cfHeaderHandle || cfHeaderHandle !== session.handle) {
+      return {
+        ok: false,
+        code: "HANDLE_MISMATCH",
+        error: cfHeaderHandle
+          ? `Logged into Codeforces as "${cfHeaderHandle}", but verified as "${session.handle}".`
+          : `Could not confirm your Codeforces login as "${session.handle}".`,
+      };
+    }
+    const syncMeta = await storage.getSyncMeta();
+    const hasConsent = Boolean(
+      syncMeta &&
+      syncMeta.cloudConsent === true &&
+      syncMeta.owner === session.handle
+    );
+    if (!hasConsent) {
+      return {
+        ok: false,
+        code: "CONSENT_REQUIRED",
+        error: "Sync your friends list once before using star sync.",
+      };
+    }
+    return null;
+  }
+
   async function handleAddFriend(message) {
     const friendHandle = utils.normalizeHandle(message && message.handle);
     if (!utils.isValidHandle(friendHandle)) {
@@ -346,6 +387,9 @@ if (typeof importScripts === "function" && typeof globalThis.CFG_BROWSER === "un
 
     const session = await storage.getSession();
     const cloudMode = config.isCloudConfigured() && Boolean(session);
+
+    const starErr = await validateStarAction(message, session, cloudMode);
+    if (starErr) return starErr;
 
     if (cloudMode) {
       if (session.handle === friendHandle) {
@@ -375,7 +419,7 @@ if (typeof importScripts === "function" && typeof globalThis.CFG_BROWSER === "un
           return {
             ok: false,
             code: "UNAUTHORIZED",
-            error: "Your session expired. Please verify your account again.",
+            error: "Your session expired. Please verify again.",
           };
         }
         return { ok: false, code: error.code || "API_ERROR", error: error.message };
@@ -400,16 +444,22 @@ if (typeof importScripts === "function" && typeof globalThis.CFG_BROWSER === "un
     const session = await storage.getSession();
     const cloudMode = config.isCloudConfigured() && Boolean(session);
 
+    const starErr = await validateStarAction(message, session, cloudMode);
+    if (starErr) return starErr;
+
     if (cloudMode) {
       const requestToken = session.token;
       const requestHandle = session.handle;
       try {
         const result = await api.removeFriend(requestToken, friendHandle);
         const cached = await storage.getFriendsCache(requestHandle);
-        const friends = Array.isArray(result && result.friends)
-          ? result.friends
-          : (cached ? cached.handles.filter((h) => h !== friendHandle) : []);
-        if (await isTokenStillActive(requestToken)) {
+        let friends = null;
+        if (Array.isArray(result && result.friends)) {
+          friends = result.friends;
+        } else if (cached) {
+          friends = cached.handles.filter((h) => h !== friendHandle);
+        }
+        if (friends !== null && (await isTokenStillActive(requestToken))) {
           await storage.setFriendsCache(requestHandle, friends);
         }
         return {
@@ -425,7 +475,7 @@ if (typeof importScripts === "function" && typeof globalThis.CFG_BROWSER === "un
           return {
             ok: false,
             code: "UNAUTHORIZED",
-            error: "Your session expired. Please verify your account again.",
+            error: "Your session expired. Please verify again.",
           };
         }
         return { ok: false, code: error.code || "API_ERROR", error: error.message };
@@ -447,7 +497,7 @@ if (typeof importScripts === "function" && typeof globalThis.CFG_BROWSER === "un
       return {
         ok: false,
         code: "NOT_CONFIGURED",
-        error: "Connect Supabase to enable private incoming friend lists.",
+        error: "This feature is unavailable right now.",
       };
     }
 
@@ -455,7 +505,7 @@ if (typeof importScripts === "function" && typeof globalThis.CFG_BROWSER === "un
       return {
         ok: false,
         code: "UNAUTHORIZED",
-        error: "Verify your Codeforces account to see who added you.",
+        error: "Verify your handle to see who added you.",
       };
     }
 
@@ -501,7 +551,7 @@ if (typeof importScripts === "function" && typeof globalThis.CFG_BROWSER === "un
         return {
           ok: false,
           code: "UNAUTHORIZED",
-          error: "Your session expired or was revoked. Please verify again.",
+          error: "Your session expired. Please verify again.",
         };
       }
       if (cached && (await isTokenStillActive(requestToken))) {
@@ -522,21 +572,21 @@ if (typeof importScripts === "function" && typeof globalThis.CFG_BROWSER === "un
   async function handleVerifyStart(message) {
     const handle = utils.normalizeHandle(message && message.handle);
     if (!utils.isValidHandle(handle)) {
-      return { ok: false, error: "Enter a valid Codeforces handle (3-24 chars: letters, numbers, _, -, .)." };
+      return { ok: false, error: "Enter a valid handle (3-24 chars: letters, numbers, _, -, .)." };
     }
 
     if (!config.isCloudConfigured()) {
       return {
         ok: false,
         code: "NOT_CONFIGURED",
-        error: "Supabase backend is not configured yet. Follow README.md to add your Supabase URL and anon key.",
+        error: "Verification is unavailable right now.",
       };
     }
 
     try {
       const data = await api.verifyStart(handle);
       if (!data.code || !data.challengeSecret) {
-        return { ok: false, error: "Server did not return a valid verification challenge." };
+        return { ok: false, error: "Could not start verification. Please try again." };
       }
       const pending = {
         handle: utils.normalizeHandle(data.handle || handle),
@@ -567,13 +617,13 @@ if (typeof importScripts === "function" && typeof globalThis.CFG_BROWSER === "un
     const challengeSecret = (pending && pending.challengeSecret) || "";
 
     if (!handle || !code || !challengeSecret) {
-      return { ok: false, error: "No active verification challenge found. Start verification again." };
+      return { ok: false, error: "No active verification code. Start again." };
     }
 
     try {
       const data = await api.verifyFinish(handle, code, challengeSecret);
       if (!data || !data.token || !data.handle) {
-        return { ok: false, error: "Server did not return a valid session token." };
+        return { ok: false, error: "Could not complete verification. Please try again." };
       }
 
       const session = {
@@ -621,7 +671,7 @@ if (typeof importScripts === "function" && typeof globalThis.CFG_BROWSER === "un
         serverRevoked = false;
         warning = error instanceof Error
           ? error.message
-          : "Could not confirm server revocation.";
+          : "Could not confirm logout.";
       }
     }
 
@@ -646,13 +696,13 @@ if (typeof importScripts === "function" && typeof globalThis.CFG_BROWSER === "un
         return {
           ok: false,
           code: "UNAUTHORIZED",
-          error: "Your session expired before deletion completed. Please verify again to delete server data.",
+          error: "Your session expired before deletion finished. Verify again to delete your account.",
         };
       }
       return {
         ok: false,
         code: error.code || "API_ERROR",
-        error: error.message || "Could not delete server account data.",
+        error: error.message || "Could not delete your account.",
       };
     }
   }

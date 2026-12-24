@@ -174,7 +174,8 @@ for (const browserMode of ["firefox", "chrome"]) {
     const initial = await send({ type: "GET_STATE" });
     assert.equal(initial.mode, "local");
     assert.equal(initial.cloudConfigured, false);
-    assert.match(initial.consentText, /will not be uploaded/i);
+    assert.match(initial.consentText, /not uploaded/i);
+    assert.equal(initial.consentSubText, "");
 
     // Local sync must NOT grant cloud upload consent
     const localSync = await send({
@@ -391,4 +392,757 @@ test("storage: invalid expiresAt expires immediately and account switch clears c
   await s.setIncomingCache("alice", ["bob"]);
   await s.setSession({ handle: "bob", token: "cfg_" + "b".repeat(64) });
   assert.equal(storage._data.has("cfg_incoming_cache"), false);
+});
+
+test("utils: rank colors and legendary grandmaster first-letter node", () => {
+  const { ctx } = loadExtensionContext();
+  const u = ctx.CFG_UTILS;
+
+  assert.equal(u.getRankClass("newbie"), "cfg-rank-newbie");
+  assert.equal(u.getRankClass("pupil"), "cfg-rank-pupil");
+  assert.equal(u.getRankClass("specialist"), "cfg-rank-specialist");
+  assert.equal(u.getRankClass("expert"), "cfg-rank-expert");
+  assert.equal(u.getRankClass("candidate master"), "cfg-rank-candidate-master");
+  assert.equal(u.getRankClass("master"), "cfg-rank-master");
+  assert.equal(u.getRankClass("international master"), "cfg-rank-master");
+  assert.equal(u.getRankClass("grandmaster"), "cfg-rank-grandmaster");
+  assert.equal(u.getRankClass("international grandmaster"), "cfg-rank-grandmaster");
+  assert.equal(u.getRankClass("legendary grandmaster"), "cfg-rank-legendary-grandmaster");
+  assert.equal(u.getRankClass(null), "cfg-rank-unrated");
+  assert.equal(u.getRankClass("unknown rank"), "cfg-rank-unrated");
+
+  // Minimal DOM mock to test createRankHandleNode safely in Node
+  const makeNode = (tag) => ({
+    tag,
+    className: "",
+    textContent: "",
+    children: [],
+    setAttribute() {},
+    addEventListener() {},
+    appendChild(child) {
+      this.children.push(child);
+    },
+  });
+  ctx.document = {
+    createElement: makeNode,
+    createTextNode: (t) => ({ textContent: t }),
+  };
+
+  const lgm = u.createRankHandleNode("tourist", "legendary grandmaster");
+  assert.equal(lgm.className, "cfg-rank-legendary-grandmaster");
+  assert.equal(lgm.children.length, 2);
+  assert.equal(lgm.children[0].className, "cfg-lgm-first");
+  assert.equal(lgm.children[0].textContent, "t");
+  assert.equal(lgm.children[1].textContent, "ourist");
+
+  const normal = u.createRankHandleNode("newuser", "pupil");
+  assert.equal(normal.className, "cfg-rank-pupil");
+  assert.equal(normal.textContent, "newuser");
+});
+
+test("utils: fetchRanksBatched isolates missing handles, spaces requests by >=2s, and stops on errors", async () => {
+  const { ctx } = loadExtensionContext();
+  const u = ctx.CFG_UTILS;
+
+  assert.equal(
+    u.extractMissingHandleFromComment("handles: User with handle Old_Name not found"),
+    "old_name"
+  );
+  assert.equal(u.buildRankBatchUrl(["Tourist", "Benq"]), "https://codeforces.com/api/user.info?handles=tourist;benq");
+
+  let now = 10000;
+  const sleeps = [];
+  const urls = [];
+  const fetchMissingOk = async (url) => {
+    urls.push(url);
+    if (url.includes("ghost")) {
+      return new Response(
+        JSON.stringify({ status: "FAILED", comment: "handles: User with handle ghost not found" }),
+        { status: 400 }
+      );
+    }
+    return new Response(
+      JSON.stringify({
+        status: "OK",
+        result: [{ handle: "tourist", rank: "legendary grandmaster" }],
+      }),
+      { status: 200 }
+    );
+  };
+
+  const res = await u.fetchRanksBatched(["tourist", "ghost", "unrated_guy"], {
+    fetchFn: fetchMissingOk,
+    nowFn: () => now,
+    sleepFn: async (ms) => {
+      sleeps.push(ms);
+      now += ms;
+    },
+    delayMs: 2000,
+    batchSize: 50,
+  });
+
+  assert.equal(res.failed, false);
+  assert.equal(urls.length, 2);
+  assert.deepEqual(sleeps, [2000]);
+  assert.equal(res.ranks.tourist, "legendary grandmaster");
+  assert.equal(res.ranks.ghost, null);
+  assert.equal(res.ranks.unrated_guy, null);
+
+  // Network/429 failure stops cleanly without throwing or endless retry
+  let failCalls = 0;
+  const resFail = await u.fetchRanksBatched(["a_user", "b_user", "c_user"], {
+    fetchFn: async () => {
+      failCalls += 1;
+      return new Response("Too Many Requests", { status: 429 });
+    },
+    nowFn: () => 50000,
+    sleepFn: async () => {},
+    batchSize: 1,
+    delayMs: 2000,
+  });
+
+  assert.equal(resFail.failed, true);
+  assert.equal(failCalls, 1, "Must stop immediately on rate limit instead of retrying every batch");
+});
+
+test("utils: theme detection and effective theme selection", () => {
+  const { ctx } = loadExtensionContext();
+  const u = ctx.CFG_UTILS;
+
+  assert.equal(u.isColorDark(u.parseRgbColor("rgb(255, 255, 255)")), false);
+  assert.equal(u.isColorDark(u.parseRgbColor("rgb(24, 26, 27)")), true);
+  assert.equal(u.isColorDark(u.parseRgbColor("#1e2025")), true);
+  assert.equal(u.isColorDark(u.parseRgbColor("rgb(20 22 25 / 100%)")), true);
+
+  // Transparent #body falls through to dark body (e.g. Dark Reader)
+  const darkDoc = {
+    getElementById(id) {
+      return id === "body" ? { id } : null;
+    },
+    body: { id: "real-body" },
+    documentElement: { id: "html" },
+  };
+  const darkWin = {
+    getComputedStyle(el) {
+      if (el.id === "body") return { backgroundColor: "rgba(0, 0, 0, 0)" };
+      if (el.id === "real-body") return { backgroundColor: "rgb(24, 26, 27)" };
+      return { backgroundColor: "rgb(255, 255, 255)" };
+    },
+  };
+  assert.equal(u.detectPageTheme(darkDoc, darkWin), "dark");
+
+  const lightWin = {
+    getComputedStyle() {
+      return { backgroundColor: "rgb(255, 255, 255)" };
+    },
+  };
+  assert.equal(u.detectPageTheme(darkDoc, lightWin), "light");
+
+  assert.equal(u.resolveEffectiveTheme("light", "dark", true), "light");
+  assert.equal(u.resolveEffectiveTheme("dark", "light", false), "dark");
+  assert.equal(u.resolveEffectiveTheme("auto", "dark", false), "dark");
+  assert.equal(u.resolveEffectiveTheme("auto", "light", true), "light");
+  assert.equal(u.resolveEffectiveTheme("auto", null, true), "dark");
+  assert.equal(u.resolveEffectiveTheme("auto", null, false), "light");
+  assert.equal(u.normalizeThemeMode("invalid"), "auto");
+});
+
+test("storage: theme preference and 24h rank cache pruning", async () => {
+  const { ctx, storage } = loadExtensionContext();
+  const s = ctx.CFG_STORAGE;
+
+  assert.equal(await s.getThemeMode(), "auto");
+  await s.setThemeMode("dark");
+  assert.equal(await s.getThemeMode(), "dark");
+  await s.setDetectedPageTheme("light");
+  assert.equal(await s.getDetectedPageTheme(), "light");
+
+  const oldTs = Date.now() - 25 * 60 * 60 * 1000;
+  await storage.set({
+    cfg_rank_cache: {
+      stale_user: { rank: "pupil", fetchedAt: oldTs },
+      fresh_user: { rank: "expert", fetchedAt: Date.now() },
+    },
+  });
+  await s.mergeRankCache({ Tourist: "Legendary Grandmaster" });
+  const cache = await s.getRankCache();
+  assert.equal("stale_user" in cache, false);
+  assert.equal(cache.fresh_user.rank, "expert");
+  assert.equal(cache.tourist.rank, "legendary grandmaster");
+
+  // Logging out preserves theme preference and rank cache
+  await s.setSession({ handle: "alice", token: "cfg_" + "a".repeat(64) });
+  await s.clearSession();
+  assert.equal(await s.getThemeMode(), "dark");
+  assert.equal((await s.getRankCache()).tourist.rank, "legendary grandmaster");
+});
+
+test("UI copy, club rules, STORE_URL gating, and cloud consent text", async () => {
+  const token = "cfg_" + "c".repeat(64);
+  const { ctx, send, storage } = loadExtensionContext({
+    supabaseUrl: "https://exampleproject.supabase.co",
+    anonKey: "sb_publishable_test",
+    mockFetch: async () => new Response(JSON.stringify({ friends: ["bob"] }), { status: 200 }),
+  });
+
+  await storage.set({ cfg_session: { handle: "alice", token, verifiedAt: new Date().toISOString() } });
+  const state = await send({ type: "GET_STATE" });
+  assert.equal(
+    state.consentMainText,
+    "Sync your friends. It's a club rule. Verified members you add can see that you added them."
+  );
+  assert.equal(state.consentSubText, "Your Codeforces friends list is uploaded.");
+  assert.equal(ctx.CFG_UTILS.STORE_URL, "");
+
+  const popupHtml = fs.readFileSync(path.join(ROOT, "src/popup/popup.html"), "utf8");
+  const popupJs = fs.readFileSync(path.join(ROOT, "src/popup/popup.js"), "utf8");
+  const contentJs = fs.readFileSync(path.join(ROOT, "src/content.js"), "utf8");
+  const privacy = fs.readFileSync(path.join(ROOT, "PRIVACY_POLICY.md"), "utf8");
+
+  assert.equal(popupHtml.includes("Private incoming friends"), false);
+  assert.equal(popupHtml.includes("Owner-only privacy enforced server-side"), false);
+  assert.equal(popupHtml.includes("versionLabel"), false);
+  assert.equal(popupHtml.includes("Local Mode"), false);
+  assert.equal(popupHtml.includes("Supabase"), false);
+  assert.ok(popupHtml.includes("1st rule of Friend'sClub: do not talk about Friend'sClub."));
+  assert.ok(popupHtml.includes("2nd rule: DO NOT talk about Friend'sClub."));
+  assert.ok(popupHtml.includes("Thanks for joining the club ❤️"));
+  assert.ok(popupHtml.includes("data-theme-mode=\"auto\""));
+  assert.ok(popupHtml.includes("data-theme-mode=\"light\""));
+  assert.ok(popupHtml.includes("data-theme-mode=\"dark\""));
+  assert.ok(popupJs.includes("Thanks for joining the club ❤️"));
+
+  assert.equal(contentJs.includes("Only visible to you"), false);
+  assert.equal(contentJs.includes("Supabase"), false);
+  assert.equal(contentJs.includes("src/lib/config.js"), false);
+  assert.ok(contentJs.includes("Recruit some members for the club by sharing Friend'sClub with your gang."));
+  assert.ok(contentJs.includes("Copy invite link"));
+  assert.ok(contentJs.includes("Go on, and recruit some members for club"));
+  assert.ok(contentJs.includes("if (storeUrl)"));
+
+  assert.ok(privacy.includes("codeforces.com/api/user.info"));
+  assert.ok(privacy.includes("Sync your friends. It's a club rule. Verified members you add can see that you added them."));
+  assert.ok(popupHtml.includes("Never paste a code someone else sends you."));
+});
+
+test("api.js: keeps timeout active while reading body and hides Supabase/config.js message", async () => {
+  // Unconfigured message
+  const unconfigured = loadExtensionContext();
+  await assert.rejects(
+    () => unconfigured.ctx.CFG_API.getMyFriends("cfg_" + "a".repeat(64)),
+    (err) => err.code === "NOT_CONFIGURED" && err.message === "This feature is unavailable right now."
+  );
+
+  // Body read stalls past REQUEST_TIMEOUT_MS -> must abort and throw TIMEOUT
+  const slowBodyFetch = async (_url, opts) => ({
+    ok: true,
+    status: 200,
+    json() {
+      return new Promise((_resolve, reject) => {
+        if (opts.signal.aborted) {
+          const e = new Error("aborted");
+          e.name = "AbortError";
+          return reject(e);
+        }
+        opts.signal.addEventListener("abort", () => {
+          const e = new Error("aborted");
+          e.name = "AbortError";
+          reject(e);
+        });
+      });
+    },
+  });
+  const { ctx } = loadExtensionContext({
+    supabaseUrl: "https://exampleproject.supabase.co",
+    anonKey: "sb_publishable_test",
+    mockFetch: slowBodyFetch,
+  });
+  ctx.CFG_CONFIG.REQUEST_TIMEOUT_MS = 25;
+
+  await assert.rejects(
+    () => ctx.CFG_API.getMyFriends("cfg_" + "a".repeat(64)),
+    (err) => err.code === "TIMEOUT"
+  );
+});
+
+test("background & storage: star actions enforce header match + cloudConsent, popup works, remove never caches []", async () => {
+  const token = "cfg_" + "s".repeat(64);
+  const { ctx, send, storage } = loadExtensionContext({
+    supabaseUrl: "https://exampleproject.supabase.co",
+    anonKey: "sb_publishable_test",
+    mockFetch: async (url) => {
+      const ep = url.split("/functions/v1/")[1];
+      if (ep === "friend-remove") {
+        return new Response(
+          JSON.stringify({ ok: true, removed: true, friends: null, listRefreshFailed: true }),
+          { status: 200 }
+        );
+      }
+      return new Response(JSON.stringify({ ok: true, added: true, friends: ["bob"] }), { status: 200 });
+    },
+  });
+
+  // Confirm storage.js persists and returns cloudConsent explicitly
+  await ctx.CFG_STORAGE.setSyncMeta({ cloudConsent: false, owner: "alice", lastSyncedCount: 1 });
+  assert.equal((await ctx.CFG_STORAGE.getSyncMeta()).cloudConsent, false);
+
+  await storage.set({ cfg_session: { handle: "alice", token, verifiedAt: new Date().toISOString() } });
+
+  // Star action with missing or mismatched header handle rejected
+  const noHeader = await send({ type: "ADD_FRIEND", handle: "bob", source: "star" });
+  assert.equal(noHeader.code, "HANDLE_MISMATCH");
+  const wrongHeader = await send({ type: "ADD_FRIEND", handle: "bob", source: "star", cfHeaderHandle: "mallory" });
+  assert.equal(wrongHeader.code, "HANDLE_MISMATCH");
+
+  // Star action with matching header handle but cloudConsent=false rejected
+  const noConsent = await send({ type: "ADD_FRIEND", handle: "bob", source: "star", cfHeaderHandle: "alice" });
+  assert.equal(noConsent.code, "CONSENT_REQUIRED");
+
+  // Star action with matching header handle AND cloudConsent=true succeeds
+  await ctx.CFG_STORAGE.setSyncMeta({ cloudConsent: true, owner: "alice", lastSyncedCount: 1 });
+  assert.equal((await ctx.CFG_STORAGE.getSyncMeta()).cloudConsent, true);
+  const okStar = await send({ type: "ADD_FRIEND", handle: "bob", source: "star", cfHeaderHandle: "alice" });
+  assert.equal(okStar.ok, true);
+
+  // Popup REMOVE_FRIEND (no source:"star") works even without cache; listRefreshFailed must NOT cache []
+  await storage.remove(["cfg_friends_cache"]);
+  const rem = await send({ type: "REMOVE_FRIEND", handle: "bob" });
+  assert.equal(rem.ok, true);
+  assert.equal(rem.friends, null);
+  assert.equal(storage._data.has("cfg_friends_cache"), false, "Must not cache [] when there is no cache and server sends no list");
+});
+
+/**
+ * Lightweight DOM harness that loads and executes the REAL src/content.js file
+ * for testing /friends pagination checks, stale banner handling, empty-state
+ * refusal, star click error toasts, and queued rank lookups.
+ */
+function loadRealContentScript({ url, makeDoc, mockFetch, sendMessageImpl, initialStorage = {} }) {
+  const storageLocal = createMemoryStorage();
+  for (const [k, v] of Object.entries(initialStorage)) {
+    storageLocal._data.set(k, structuredClone(v));
+  }
+
+  const elementsById = new Map();
+  const toasts = [];
+  const sentMessages = [];
+
+  function makeEl(tag) {
+    const attrs = new Map();
+    const listeners = new Map();
+    const el = {
+      tagName: String(tag || "div").toUpperCase(),
+      id: "",
+      className: "",
+      textContent: "",
+      style: {},
+      dataset: {},
+      disabled: false,
+      children: [],
+      parentElement: null,
+      setAttribute(k, v) {
+        attrs.set(k, String(v));
+        if (k === "id") {
+          el.id = String(v);
+          elementsById.set(el.id, el);
+        }
+      },
+      getAttribute(k) {
+        return attrs.has(k) ? attrs.get(k) : null;
+      },
+      appendChild(child) {
+        if (!child) return child;
+        if (child.id) elementsById.set(child.id, child);
+        child.parentElement = el;
+        el.children.push(child);
+        if (el.id === "cfg-toast-root" && child.className && child.className.includes("cfg-toast")) {
+          toasts.push({ text: child.textContent, className: child.className });
+        }
+        return child;
+      },
+      replaceChildren(...nodes) {
+        el.children = [];
+        for (const n of nodes) if (n) el.appendChild(n);
+      },
+      prepend(child) {
+        if (child.id) elementsById.set(child.id, child);
+        child.parentElement = el;
+        el.children.unshift(child);
+      },
+      insertBefore(child) {
+        return el.appendChild(child);
+      },
+      insertAdjacentElement(_pos, child) {
+        return el.appendChild(child);
+      },
+      remove() {
+        if (el.id) elementsById.delete(el.id);
+      },
+      addEventListener(type, fn) {
+        if (!listeners.has(type)) listeners.set(type, []);
+        listeners.get(type).push(fn);
+      },
+      async trigger(type, event = { isTrusted: true }) {
+        const list = listeners.get(type) || [];
+        for (const fn of list) await fn(event);
+      },
+      closest() { return null; },
+      querySelector() { return null; },
+      querySelectorAll() { return []; },
+      classList: {
+        add(c) { if (!el.className.includes(c)) el.className = `${el.className} ${c}`.trim(); },
+        remove(c) { el.className = el.className.replace(c, "").trim(); },
+      },
+    };
+    return el;
+  }
+
+  const pageContent = makeEl("div");
+  pageContent.id = "pageContent";
+  elementsById.set("pageContent", pageContent);
+  const body = makeEl("body");
+
+  const doc = makeDoc({ makeEl, elementsById, pageContent, body });
+  doc.createElement = (tag) => makeEl(tag);
+  doc.createTextNode = (t) => ({ textContent: String(t) });
+  doc.body = doc.body || body;
+  doc.documentElement = doc.documentElement || makeEl("html");
+  doc.head = doc.head || makeEl("head");
+  const origGetById = doc.getElementById ? doc.getElementById.bind(doc) : null;
+  doc.getElementById = (id) => elementsById.get(id) || (origGetById ? origGetById(id) : null);
+
+  const apiSurface = {
+    storage: { local: storageLocal, onChanged: storageLocal.onChanged },
+    runtime: {
+      lastError: null,
+      sendMessage(msg, cb) {
+        sentMessages.push(msg);
+        const p = Promise.resolve(sendMessageImpl(msg));
+        if (cb) {
+          p.then((res) => cb(res));
+          return;
+        }
+        return p;
+      },
+      onMessage: { addListener() {} },
+      getURL: (p) => p,
+      getManifest: () => ({ version: "1.1.0" }),
+    },
+  };
+
+  const sandbox = {
+    console,
+    URL,
+    Date,
+    Set,
+    Map,
+    Promise,
+    AbortController,
+    setTimeout: (fn, ms) => setTimeout(fn, Math.min(ms || 0, 5)),
+    clearTimeout,
+    document: doc,
+    window: {
+      location: { href: url },
+      getComputedStyle: () => ({ backgroundColor: "rgb(255, 255, 255)" }),
+      addEventListener() {},
+    },
+    DOMParser: class {
+      parseFromString(html) {
+        return sandbox.__parseHtml(html);
+      }
+    },
+    __parseHtml: () => ({ querySelector: () => null, querySelectorAll: () => [] }),
+    MutationObserver: undefined,
+    fetch: mockFetch || (() => Promise.reject(new Error("Unexpected fetch"))),
+    browser: apiSurface,
+  };
+  sandbox.globalThis = sandbox;
+  const context = vm.createContext(sandbox);
+
+  for (const rel of ["src/lib/browser-api.js", "src/lib/utils.js", "src/lib/storage.js", "src/content.js"]) {
+    const code = fs.readFileSync(path.join(ROOT, rel), "utf8");
+    vm.runInContext(code, context, { filename: rel });
+  }
+
+  return { ctx: context, doc, elementsById, toasts, sentMessages, storage: storageLocal };
+}
+
+function makeFakeCfDoc(htmlHeaderHandle, { hasTable = true, isLogin = false, friendHandles = [], paginationUrls = [] } = {}) {
+  const headerLinks = htmlHeaderHandle
+    ? [{ getAttribute: () => `/profile/${htmlHeaderHandle}` }]
+    : [];
+  const logoutLink = htmlHeaderHandle
+    ? { parentElement: { querySelectorAll: (s) => (s.includes("/profile/") ? headerLinks : []) } }
+    : null;
+  const tableEl = hasTable && !isLogin ? { tagName: "TABLE" } : null;
+  const friendLinks = friendHandles.map((h) => ({ getAttribute: () => `/profile/${h}` }));
+  const pageLinks = paginationUrls.map((h) => ({ getAttribute: () => h }));
+  const headerObj = {
+    querySelector(s) {
+      if (s.includes("logout")) return logoutLink;
+      return null;
+    },
+  };
+  return {
+    querySelector(s) {
+      if (s === "#header") return headerObj;
+      if (s.includes("input[type=\"password\"]") || s.includes("#enterForm")) {
+        return isLogin ? { tagName: "INPUT" } : null;
+      }
+      if (s === ".datatable table") return tableEl;
+      if (s === "#pageContent .datatable" || s === ".datatable") return hasTable && !isLogin ? { parentElement: null } : null;
+      return null;
+    },
+    querySelectorAll(s) {
+      if (s.includes(".datatable table tbody a")) return friendLinks;
+      if (s === ".pagination, .page-index") return paginationUrls.length ? [{ textContent: "1 2" }] : [];
+      if (s.includes(".pagination a[href]")) return pageLinks;
+      return [];
+    },
+  };
+}
+
+test("real content.js: rejects 200 login/wrong-user/empty page 2, refreshes stale banner, requires re-click on mode change, refuses empty sync on warning/expired, says Saved on this device", async () => {
+  let stateMode = "local";
+  let stateSession = null;
+  let stateFriends = ["bob"];
+  let stateFriendsWarning = null;
+  let stateSessionExpired = false;
+  let page2ResponseHtml = "LOGIN_PAGE";
+
+  const mainDocHolder = {};
+  const harness = loadRealContentScript({
+    url: "https://codeforces.com/friends",
+    makeDoc: ({ pageContent }) => {
+      const base = makeFakeCfDoc("alice", {
+        hasTable: true,
+        friendHandles: ["bob"],
+        paginationUrls: ["/friends/page/2"],
+      });
+      mainDocHolder.doc = {
+        getElementById: (id) => (id === "pageContent" ? pageContent : null),
+        querySelector: (s) => (s === "#pageContent .datatable" ? { parentElement: pageContent } : base.querySelector(s)),
+        querySelectorAll: (s) => base.querySelectorAll(s),
+      };
+      return mainDocHolder.doc;
+    },
+    mockFetch: async (url) => {
+      if (String(url).includes("/friends/page/2")) {
+        return new Response(page2ResponseHtml, { status: 200 });
+      }
+      return new Response(JSON.stringify({ status: "OK", result: [] }), { status: 200 });
+    },
+    sendMessageImpl: async (msg) => {
+      if (msg.type === "GET_STATE") {
+        return {
+          ok: true,
+          mode: stateMode,
+          session: stateSession,
+          friends: stateFriends,
+          friendsWarning: stateFriendsWarning,
+          sessionExpired: stateSessionExpired,
+          syncMeta: null,
+        };
+      }
+      if (msg.type === "SYNC_FRIENDS") {
+        return { ok: true, mode: stateMode, count: msg.handles.length, addedCount: 0, removedCount: 0, friends: msg.handles };
+      }
+      return { ok: true };
+    },
+  });
+
+  harness.ctx.__parseHtml = (html) => {
+    if (html === "LOGIN_PAGE") return makeFakeCfDoc(null, { isLogin: true, hasTable: false });
+    if (html === "WRONG_USER") return makeFakeCfDoc("mallory", { hasTable: true, friendHandles: ["evil"] });
+    if (html === "EMPTY_PAGE2") return makeFakeCfDoc("alice", { hasTable: true, friendHandles: [] });
+    return makeFakeCfDoc("alice", { hasTable: true, friendHandles: ["charlie"] });
+  };
+
+  await new Promise((r) => setTimeout(r, 25));
+  const banner = harness.elementsById.get("cfg-sync-banner-root");
+  assert.ok(banner, "Banner must be injected");
+  const syncBtn = banner.children[1].children[0];
+  const consentMain = banner.children[0].children[1];
+  const statusEl = banner.children[0].children[3];
+
+  // Initial local mode notice
+  assert.match(consentMain.textContent, /Not uploaded/i);
+
+  // Bug 3: storage change updates stale banner immediately
+  stateMode = "cloud";
+  stateSession = { handle: "alice" };
+  await harness.storage.set({ cfg_session: { handle: "alice", token: "cfg_" + "a".repeat(64) } });
+  await new Promise((r) => setTimeout(r, 20));
+  assert.match(consentMain.textContent, /Sync your friends\. It's a club rule/i);
+
+  // Bug 3: switch back to local silently (without storage event) -> first click updates banner and does NOT sync
+  stateMode = "local";
+  stateSession = null;
+  await syncBtn.trigger("click");
+  assert.equal(harness.sentMessages.some((m) => m.type === "SYNC_FRIENDS"), false);
+  assert.match(statusEl.textContent, /click Sync Friends Now again/i);
+
+  // Bug 2: page 2 returns 200 login page -> cancelled
+  page2ResponseHtml = "LOGIN_PAGE";
+  await syncBtn.trigger("click");
+  assert.equal(harness.sentMessages.some((m) => m.type === "SYNC_FRIENDS"), false);
+  assert.match(statusEl.textContent, /unexpected login, challenge, or empty page/i);
+
+  // Bug 2: page 2 returns 200 wrong user -> cancelled
+  page2ResponseHtml = "WRONG_USER";
+  await syncBtn.trigger("click");
+  assert.equal(harness.sentMessages.some((m) => m.type === "SYNC_FRIENDS"), false);
+
+  // Bug 2: page 2 returns 200 empty friends table -> cancelled
+  page2ResponseHtml = "EMPTY_PAGE2";
+  await syncBtn.trigger("click");
+  assert.equal(harness.sentMessages.some((m) => m.type === "SYNC_FRIENDS"), false);
+
+  // Valid page 2 succeeds and local save says "Saved on this device", NOT "Synced"
+  page2ResponseHtml = "VALID_PAGE2";
+  await syncBtn.trigger("click");
+  assert.equal(harness.sentMessages.some((m) => m.type === "SYNC_FRIENDS"), true);
+  assert.match(statusEl.textContent, /Saved on this device/i);
+  assert.equal(/Synced/i.test(statusEl.textContent), false);
+
+  // Bug 4: empty current page with friendsWarning refuses empty sync (never treats count as 0)
+  const emptyHarness = loadRealContentScript({
+    url: "https://codeforces.com/friends",
+    makeDoc: ({ pageContent }) => {
+      const base = makeFakeCfDoc("alice", { hasTable: true, friendHandles: [] });
+      return {
+        getElementById: (id) => (id === "pageContent" ? pageContent : null),
+        querySelector: (s) => (s === "#pageContent .datatable" ? { parentElement: pageContent } : base.querySelector(s)),
+        querySelectorAll: (s) => base.querySelectorAll(s),
+      };
+    },
+    sendMessageImpl: async (msg) => {
+      if (msg.type === "GET_STATE") {
+        return { ok: true, mode: "cloud", session: { handle: "alice" }, friends: [], friendsWarning: "offline" };
+      }
+      return { ok: true };
+    },
+  });
+  await new Promise((r) => setTimeout(r, 25));
+  const eBtn = emptyHarness.elementsById.get("cfg-sync-banner-root").children[1].children[0];
+  await eBtn.trigger("click");
+  await eBtn.trigger("click");
+  assert.equal(emptyHarness.sentMessages.some((m) => m.type === "SYNC_FRIENDS"), false);
+});
+
+test("real content.js: star click sends source/header & shows error toast on failure; rank lookup queues concurrent calls", async () => {
+  const starEl = {
+    tagName: "IMG",
+    className: "addFriend",
+    dataset: {},
+    listeners: {},
+    addEventListener(type, fn) { this.listeners[type] = fn; },
+  };
+  const fetchedRankUrls = [];
+  let releaseFirstFetch;
+
+  const harness = loadRealContentScript({
+    url: "https://codeforces.com/profile/bob",
+    makeDoc: () => {
+      const base = makeFakeCfDoc("alice");
+      return {
+        querySelector: (s) => base.querySelector(s),
+        querySelectorAll: (s) => {
+          if (s.includes("addFriend")) return [starEl];
+          return base.querySelectorAll(s);
+        },
+      };
+    },
+    mockFetch: (url) => {
+      fetchedRankUrls.push(String(url));
+      if (String(url).includes("alpha")) {
+        return new Promise((resolve) => {
+          releaseFirstFetch = () =>
+            resolve(new Response(JSON.stringify({ status: "OK", result: [{ handle: "alpha", rank: "pupil" }] }), { status: 200 }));
+        });
+      }
+      return Promise.resolve(
+        new Response(JSON.stringify({ status: "OK", result: [{ handle: "beta", rank: "expert" }] }), { status: 200 })
+      );
+    },
+    sendMessageImpl: async (msg) => {
+      if (msg.type === "GET_PROFILE_STATE") {
+        return {
+          ok: true,
+          mode: "cloud",
+          cloudConfigured: true,
+          profileHandle: "bob",
+          verifiedHandle: "alice",
+          isSelf: false,
+          isFriend: false,
+          hasSyncedConsent: true,
+        };
+      }
+      if (msg.type === "ADD_FRIEND") {
+        return { ok: false, error: "Add failed test" };
+      }
+      return { ok: true };
+    },
+  });
+
+  await new Promise((r) => setTimeout(r, 25));
+  assert.ok(typeof starEl.listeners.click === "function", "Star listener must be attached");
+
+  // Trigger trusted star click -> must send source:"star" & cfHeaderHandle:"alice" and show error toast
+  starEl.listeners.click({ isTrusted: true });
+  await new Promise((r) => setTimeout(r, 25));
+
+  const addMsg = harness.sentMessages.find((m) => m.type === "ADD_FRIEND");
+  assert.ok(addMsg);
+  assert.equal(addMsg.source, "star");
+  assert.equal(addMsg.cfHeaderHandle, "alice");
+  assert.ok(
+    harness.toasts.some((t) => t.className.includes("cfg-toast-error") && t.text.includes("Add failed test")),
+    "Must show error toast when star click add fails"
+  );
+
+  // Verify rank queuing inside real content.js by triggering two overlapping /friends sync rank loads
+  const qBannerHarness = loadRealContentScript({
+    url: "https://codeforces.com/friends",
+    makeDoc: ({ pageContent }) => {
+      const base = makeFakeCfDoc("alice", { hasTable: true, friendHandles: ["beta"] });
+      return {
+        getElementById: (id) => (id === "pageContent" ? pageContent : null),
+        querySelector: (s) => (s === "#pageContent .datatable" ? { parentElement: pageContent } : base.querySelector(s)),
+        querySelectorAll: (s) => base.querySelectorAll(s),
+      };
+    },
+    mockFetch: (url) => {
+      fetchedRankUrls.push(String(url));
+      if (String(url).includes("alpha")) {
+        return new Promise((resolve) => {
+          releaseFirstFetch = () =>
+            resolve(new Response(JSON.stringify({ status: "OK", result: [{ handle: "alpha", rank: "pupil" }] }), { status: 200 }));
+        });
+      }
+      return Promise.resolve(
+        new Response(JSON.stringify({ status: "OK", result: [{ handle: "beta", rank: "expert" }] }), { status: 200 })
+      );
+    },
+    sendMessageImpl: async (msg) => {
+      if (msg.type === "GET_STATE") {
+        return { ok: true, mode: "cloud", session: { handle: "alice" }, friends: ["alpha"] };
+      }
+      if (msg.type === "SYNC_FRIENDS") {
+        return { ok: true, mode: "cloud", count: 1, addedCount: 1, removedCount: 0, friends: ["beta"] };
+      }
+      return { ok: true };
+    },
+  });
+
+  await new Promise((r) => setTimeout(r, 25));
+  assert.ok(fetchedRankUrls.some((u) => u.includes("alpha")), "First rank lookup must start for alpha");
+
+  // Trigger sync while alpha rank fetch is still in flight -> beta must be queued, NOT dropped!
+  const qBtn = qBannerHarness.elementsById.get("cfg-sync-banner-root").children[1].children[0];
+  await qBtn.trigger("click");
+  assert.ok(typeof releaseFirstFetch === "function");
+  releaseFirstFetch();
+  await new Promise((r) => setTimeout(r, 40));
+  assert.ok(fetchedRankUrls.some((u) => u.includes("beta")), "Queued handle beta must be fetched after alpha finishes");
 });

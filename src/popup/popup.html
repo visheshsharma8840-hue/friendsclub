@@ -1,5 +1,5 @@
 <!DOCTYPE html>
-<html lang="en">
+<html lang="en" data-cfg-theme="light">
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
@@ -10,13 +10,17 @@
   <div class="app">
     <header class="header">
       <div class="brand">
-        <img src="../icons/icon-48.png" alt="Friend'sClub logo" class="logo" width="32" height="32" />
-        <div class="brand-text">
-          <h1 class="title">Friend'sClub</h1>
-          <p class="subtitle">Private incoming friends</p>
-        </div>
+        <img src="../icons/icon-48.png" alt="Friend'sClub logo" class="logo" width="28" height="28" />
+        <h1 class="title">Friend'sClub</h1>
       </div>
-      <span id="statusBadge" class="badge badge-muted">Loading...</span>
+      <div class="header-right">
+        <div class="theme-switch" role="group" aria-label="Theme">
+          <button type="button" class="theme-btn" data-theme-mode="auto" aria-pressed="true">Auto</button>
+          <button type="button" class="theme-btn" data-theme-mode="light" aria-pressed="false">Light</button>
+          <button type="button" class="theme-btn" data-theme-mode="dark" aria-pressed="false">Dark</button>
+        </div>
+        <span id="statusBadge" class="status-text">Loading...</span>
+      </div>
     </header>
 
     <div id="alertBanner" class="alert hidden" role="alert"></div>
@@ -32,23 +36,18 @@
       <div id="verifiedView" class="hidden">
         <div class="account-row">
           <div class="account-info">
-            <span class="label">Verified Handle</span>
             <a id="verifiedHandleLink" class="handle-link" target="_blank" rel="noopener noreferrer"></a>
+            <span class="thanks-text">Thanks for joining the club ❤️</span>
           </div>
-          <div class="account-actions">
-            <button id="logoutBtn" type="button" class="btn btn-danger-ghost">Logout</button>
-          </div>
+          <button id="logoutBtn" type="button" class="btn btn-secondary btn-sm">Logout</button>
         </div>
-        <p class="hint">
-          Visit your own Codeforces profile and click <strong>See who</strong>
-          next to <em>Friend of: N users</em>.
-        </p>
+        <p class="hint">Open your profile and click <strong>See who</strong>.</p>
         <div class="delete-row">
-          <button id="deleteAccountBtn" type="button" class="link-danger">Delete my account &amp; server data</button>
+          <button id="deleteAccountBtn" type="button" class="link-danger">Delete my account</button>
           <div id="deleteConfirmBox" class="confirm-box hidden">
-            <span>Permanently delete your Friend'sClub account and synced friendships?</span>
+            <span>Permanently delete your account and synced friends?</span>
             <div class="button-row">
-              <button id="confirmDeleteBtn" type="button" class="btn btn-danger btn-sm flex-1">Yes, Delete</button>
+              <button id="confirmDeleteBtn" type="button" class="btn btn-danger btn-sm flex-1">Yes, delete</button>
               <button id="cancelDeleteBtn" type="button" class="btn btn-secondary btn-sm">Cancel</button>
             </div>
           </div>
@@ -57,14 +56,12 @@
 
       <!-- Unverified / Verify Start State -->
       <div id="verifyStartView" class="hidden">
-        <div id="localModeNotice" class="info-box hidden">
-          <strong>Local Mode active.</strong> Synced friends stay in this browser.
-          Configure Supabase in <code>src/lib/config.js</code> to enable account
-          verification and private incoming friend lists.
+        <div id="unavailableNotice" class="info-box hidden">
+          Verification is unavailable right now.
         </div>
 
         <form id="verifyStartForm" class="stack">
-          <label for="handleInput" class="label">Verify your Codeforces account</label>
+          <label for="handleInput" class="label">Verify your Codeforces handle</label>
           <div class="input-row">
             <input
               id="handleInput"
@@ -77,9 +74,7 @@
             />
             <button id="startVerifyBtn" type="submit" class="btn btn-primary">Verify</button>
           </div>
-          <p class="hint">
-            You'll place a one-time code in your Codeforces profile to prove ownership.
-          </p>
+          <p class="hint">Put a one-time code on your profile to confirm it's you.</p>
         </form>
       </div>
 
@@ -91,8 +86,7 @@
         </div>
 
         <p class="hint">
-          Temporarily set your <strong>Organization</strong> or
-          <strong>First Name (English)</strong> in Codeforces Settings to this exact code:
+          Set <strong>Organization</strong> or <strong>First Name (English)</strong> to:
         </p>
 
         <div class="code-box">
@@ -100,18 +94,18 @@
           <button id="copyCodeBtn" type="button" class="btn btn-secondary btn-sm">Copy</button>
         </div>
 
+        <p class="hint">Never paste a code someone else sends you.</p>
+
         <a
           id="cfSettingsLink"
           href="https://codeforces.com/settings/social"
           target="_blank"
           rel="noopener noreferrer"
           class="link-inline"
-        >
-          Open Codeforces Social Settings &rarr;
-        </a>
+        >Open Codeforces settings &rarr;</a>
 
         <div class="button-row">
-          <button id="finishVerifyBtn" type="button" class="btn btn-success flex-1">Check &amp; Verify</button>
+          <button id="finishVerifyBtn" type="button" class="btn btn-primary flex-1">Check &amp; Verify</button>
           <button id="cancelVerifyBtn" type="button" class="btn btn-secondary">Cancel</button>
         </div>
       </div>
@@ -121,15 +115,16 @@
     <section class="card">
       <div class="card-header">
         <div class="title-with-count">
-          <h2 class="card-title">Synced Friends</h2>
-          <span id="friendsCount" class="count-pill">0</span>
+          <h2 class="card-title">Friends</h2>
+          <span id="friendsCount" class="count-text">(0)</span>
         </div>
-        <button id="refreshFriendsBtn" type="button" class="icon-btn" title="Refresh friend list" aria-label="Refresh friend list">&#x21bb;</button>
+        <button id="refreshFriendsBtn" type="button" class="btn btn-secondary btn-sm" title="Refresh list" aria-label="Refresh friend list">Refresh</button>
       </div>
 
-      <p id="consentNotice" class="consent-note">
-        Your Codeforces friends list will be uploaded so those users can see you added them if they verify their account.
-      </p>
+      <div class="consent-box">
+        <p id="consentNotice" class="consent-main">Sync your friends. It's a club rule. Verified members you add can see that you added them.</p>
+        <p id="consentSubNotice" class="consent-sub">Your Codeforces friends list is uploaded.</p>
+      </div>
 
       <a
         id="syncFriendsLink"
@@ -137,32 +132,25 @@
         target="_blank"
         rel="noopener noreferrer"
         class="btn btn-primary btn-block"
-      >
-        Sync my CF Friends
-      </a>
+      >Sync my CF Friends</a>
 
       <div id="syncMetaRow" class="sync-meta hidden"></div>
 
-      <div id="friendsLoading" class="empty-state hidden">
-        <span class="spinner"></span> Loading friends...
-      </div>
+      <div id="friendsLoading" class="empty-state hidden">Loading...</div>
 
       <div id="friendsEmpty" class="empty-state hidden">
-        No friends synced yet. Click <strong>Sync my CF Friends</strong> above,
-        then press <strong>Sync Friends Now</strong> on Codeforces.
+        No friends synced yet.
       </div>
 
       <ul id="friendsList" class="friends-list"></ul>
     </section>
 
-    <footer class="footer">
-      <span>Owner-only privacy enforced server-side</span>
-      <span id="versionLabel">v1.0.0</span>
-    </footer>
+    <p class="club-rules">1st rule of Friend'sClub: do not talk about Friend'sClub.<br />2nd rule: DO NOT talk about Friend'sClub.</p>
   </div>
 
   <script src="../lib/browser-api.js"></script>
   <script src="../lib/utils.js"></script>
+  <script src="../lib/storage.js"></script>
   <script src="popup.js"></script>
 </body>
 </html>

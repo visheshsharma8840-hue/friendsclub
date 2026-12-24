@@ -33,6 +33,10 @@ function readJson(filePath) {
 function copyDirRecursive(src, dest) {
   fs.mkdirSync(dest, { recursive: true });
   for (const entry of fs.readdirSync(src, { withFileTypes: true })) {
+    // Exclude master high-res source icon and old svg from built packages.
+    if (entry.name === "Friend'sclub icon.png" || entry.name === "icon.svg") {
+      continue;
+    }
     const srcPath = path.join(src, entry.name);
     const destPath = path.join(dest, entry.name);
     if (entry.isDirectory()) {

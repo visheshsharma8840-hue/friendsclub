@@ -3,17 +3,20 @@
  *
  * Uses safe DOM rendering (textContent + createEl) everywhere and communicates
  * with background.js via the cross-browser CFG_BROWSER shim.
+ * Reads theme and rank cache from storage.local (never calls Codeforces API directly).
  */
 (function () {
   "use strict";
 
   const browserApi = globalThis.CFG_BROWSER;
   const utils = globalThis.CFG_UTILS;
+  const storage = globalThis.CFG_STORAGE;
 
   const els = {
     statusBadge: document.getElementById("statusBadge"),
     alertBanner: document.getElementById("alertBanner"),
     verifiedAtLabel: document.getElementById("verifiedAtLabel"),
+    themeButtons: Array.from(document.querySelectorAll(".theme-btn")),
 
     verifiedView: document.getElementById("verifiedView"),
     verifiedHandleLink: document.getElementById("verifiedHandleLink"),
@@ -24,7 +27,7 @@
     cancelDeleteBtn: document.getElementById("cancelDeleteBtn"),
 
     verifyStartView: document.getElementById("verifyStartView"),
-    localModeNotice: document.getElementById("localModeNotice"),
+    unavailableNotice: document.getElementById("unavailableNotice"),
     verifyStartForm: document.getElementById("verifyStartForm"),
     handleInput: document.getElementById("handleInput"),
     startVerifyBtn: document.getElementById("startVerifyBtn"),
@@ -41,18 +44,45 @@
     friendsCount: document.getElementById("friendsCount"),
     refreshFriendsBtn: document.getElementById("refreshFriendsBtn"),
     consentNotice: document.getElementById("consentNotice"),
+    consentSubNotice: document.getElementById("consentSubNotice"),
     syncFriendsLink: document.getElementById("syncFriendsLink"),
     syncMetaRow: document.getElementById("syncMetaRow"),
     friendsLoading: document.getElementById("friendsLoading"),
     friendsEmpty: document.getElementById("friendsEmpty"),
     friendsList: document.getElementById("friendsList"),
-
-    versionLabel: document.getElementById("versionLabel"),
   };
 
   let state = null;
   let countdownTimer = null;
   let alertTimer = null;
+  let themeMode = "auto";
+  let lastPageTheme = null;
+  let rankCache = {};
+
+  function getSystemPrefersDark() {
+    try {
+      return Boolean(window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches);
+    } catch {
+      return false;
+    }
+  }
+
+  function applyTheme() {
+    const effective = utils.resolveEffectiveTheme(themeMode, lastPageTheme, getSystemPrefersDark());
+    document.documentElement.setAttribute("data-cfg-theme", effective);
+    for (const btn of els.themeButtons) {
+      const mode = btn.getAttribute("data-theme-mode");
+      btn.setAttribute("aria-pressed", mode === themeMode ? "true" : "false");
+    }
+  }
+
+  function getCachedRank(handle) {
+    const h = utils.normalizeHandle(handle);
+    const entry = rankCache[h];
+    if (!entry || !Number.isFinite(entry.fetchedAt)) return null;
+    if (Date.now() - entry.fetchedAt >= utils.RANK_CACHE_TTL_MS) return null;
+    return typeof entry.rank === "string" ? entry.rank : null;
+  }
 
   function showAlert(message, type = "info", durationMs = 4500) {
     if (alertTimer) clearTimeout(alertTimer);
@@ -82,7 +112,7 @@
     const target = typeof expiresAt === "number" ? expiresAt : Date.parse(expiresAt);
     if (!Number.isFinite(target) || Date.now() >= target) {
       els.countdownText.textContent = "Expired";
-      showAlert("Verification code expired. Please request a new one.", "error", 0);
+      showAlert("Code expired. Request a new one.", "error", 0);
       return;
     }
     function tick() {
@@ -90,7 +120,7 @@
       els.countdownText.textContent = text ? `Expires in ${text}` : "";
       if (text === "00:00") {
         stopCountdown();
-        showAlert("Verification code expired. Please request a new one.", "error", 0);
+        showAlert("Code expired. Request a new one.", "error", 0);
         loadState(false);
       }
     }
@@ -98,9 +128,18 @@
     countdownTimer = setInterval(tick, 1000);
   }
 
+  function renderVerifiedHandle() {
+    if (!state || !state.session || !state.session.handle) return;
+    const handle = state.session.handle;
+    els.verifiedHandleLink.setAttribute("href", utils.getProfileUrl(handle));
+    els.verifiedHandleLink.replaceChildren(
+      utils.createRankHandleNode(handle, getCachedRank(handle))
+    );
+  }
+
   function renderFriends(friends) {
     const list = Array.isArray(friends) ? friends : [];
-    els.friendsCount.textContent = String(list.length);
+    els.friendsCount.textContent = `(${list.length})`;
     els.friendsLoading.classList.add("hidden");
     els.friendsList.replaceChildren();
 
@@ -112,15 +151,18 @@
     els.friendsEmpty.classList.add("hidden");
 
     for (const handle of list) {
-      const link = utils.createEl("a", {
-        className: "friend-link",
-        text: handle,
-        attrs: {
-          href: utils.getProfileUrl(handle),
-          target: "_blank",
-          rel: "noopener noreferrer",
+      const link = utils.createEl(
+        "a",
+        {
+          className: "friend-link",
+          attrs: {
+            href: utils.getProfileUrl(handle),
+            target: "_blank",
+            rel: "noopener noreferrer",
+          },
         },
-      });
+        [utils.createRankHandleNode(handle, getCachedRank(handle))]
+      );
 
       const removeBtn = utils.createEl("button", {
         className: "remove-btn",
@@ -128,7 +170,7 @@
         attrs: {
           type: "button",
           "aria-label": `Remove ${handle}`,
-          title: "Remove here (re-syncing /friends re-adds friends still starred on Codeforces)",
+          title: "Removes here; syncing again re-adds starred Codeforces friends",
         },
         on: {
           click: async () => {
@@ -136,13 +178,17 @@
             removeBtn.textContent = "...";
             const res = await send("REMOVE_FRIEND", { handle });
             if (!res.ok) {
-              showAlert(res.error || "Failed to remove friend.", "error");
+              showAlert(res.error || "Could not remove friend.", "error");
               removeBtn.disabled = false;
               removeBtn.textContent = "Remove";
               return;
             }
             showAlert(`Removed ${handle}.`, "info", 2500);
-            renderFriends(res.friends || []);
+            const nextFriends = Array.isArray(res.friends)
+              ? res.friends
+              : list.filter((h) => h !== handle);
+            if (state) state.friends = nextFriends;
+            renderFriends(nextFriends);
           },
         },
       });
@@ -157,10 +203,6 @@
     state = nextState;
     stopCountdown();
 
-    if (state.version) {
-      els.versionLabel.textContent = `v${state.version}`;
-    }
-
     if (state.socialSettingsUrl) {
       els.cfSettingsLink.setAttribute("href", state.socialSettingsUrl);
     }
@@ -169,9 +211,14 @@
       els.syncFriendsLink.setAttribute("href", state.friendsPageUrl);
     }
 
-    if (state.consentText) {
-      els.consentNotice.textContent = state.consentText;
-    }
+    const isCloud = state.mode === "cloud";
+    els.consentNotice.textContent = state.consentMainText
+      || (isCloud ? utils.SYNC_CONSENT_MAIN : utils.LOCAL_SYNC_NOTICE_TEXT);
+    const subText = typeof state.consentSubText === "string"
+      ? state.consentSubText
+      : (isCloud ? utils.SYNC_CONSENT_SUB : "");
+    els.consentSubNotice.textContent = subText;
+    els.consentSubNotice.classList.toggle("hidden", !subText);
 
     if (state.syncMeta && state.syncMeta.lastSyncedAt) {
       const rel = utils.formatRelativeTime(Date.parse(state.syncMeta.lastSyncedAt));
@@ -182,38 +229,37 @@
       els.syncMetaRow.textContent = "";
     }
 
-    // Status badge + account view
+    // Account view
     els.verifiedView.classList.add("hidden");
     els.verifyStartView.classList.add("hidden");
     els.verifyPendingView.classList.add("hidden");
-    els.localModeNotice.classList.add("hidden");
+    els.unavailableNotice.classList.add("hidden");
     els.verifiedAtLabel.textContent = "";
 
     if (state.session && state.session.handle) {
       els.statusBadge.textContent = "Verified";
-      els.statusBadge.className = "badge badge-success";
+      els.statusBadge.className = "status-text status-ok";
       els.verifiedView.classList.remove("hidden");
-      els.verifiedHandleLink.textContent = state.session.handle;
-      els.verifiedHandleLink.setAttribute("href", utils.getProfileUrl(state.session.handle));
+      renderVerifiedHandle();
       if (state.session.verifiedAt) {
         const d = new Date(state.session.verifiedAt);
         if (!Number.isNaN(d.getTime())) {
-          els.verifiedAtLabel.textContent = `Verified ${d.toLocaleDateString()}`;
+          els.verifiedAtLabel.textContent = d.toLocaleDateString();
         }
       }
     } else if (state.pendingVerification) {
       els.statusBadge.textContent = "Pending";
-      els.statusBadge.className = "badge badge-warning";
+      els.statusBadge.className = "status-text status-warn";
       els.verifyPendingView.classList.remove("hidden");
       els.pendingHandleText.textContent = state.pendingVerification.handle;
       els.challengeCodeText.textContent = state.pendingVerification.code;
       startCountdown(state.pendingVerification.expiresAt);
     } else {
-      els.statusBadge.textContent = state.cloudConfigured ? "Not verified" : "Local mode";
-      els.statusBadge.className = state.cloudConfigured ? "badge badge-warning" : "badge badge-muted";
+      els.statusBadge.textContent = state.cloudConfigured ? "Not verified" : "";
+      els.statusBadge.className = state.cloudConfigured ? "status-text status-warn" : "status-text";
       els.verifyStartView.classList.remove("hidden");
       if (!state.cloudConfigured) {
-        els.localModeNotice.classList.remove("hidden");
+        els.unavailableNotice.classList.remove("hidden");
         els.verifyStartForm.classList.add("hidden");
       } else {
         els.verifyStartForm.classList.remove("hidden");
@@ -221,9 +267,9 @@
     }
 
     if (state.sessionExpired) {
-      showAlert("Your previous session expired or was revoked. Please verify again.", "error", 0);
+      showAlert("Your session expired. Please verify again.", "error", 0);
     } else if (state.friendsWarning) {
-      showAlert(`Showing cached friends (${state.friendsWarning})`, "info", 5000);
+      showAlert(`Could not refresh friends (${state.friendsWarning})`, "info", 5000);
     }
 
     renderFriends(state.friends || []);
@@ -232,7 +278,7 @@
   async function send(type, payload = {}) {
     try {
       const response = await browserApi.runtime.sendMessage({ type, ...payload });
-      return response || { ok: false, error: "Empty response from background script." };
+      return response || { ok: false, error: "No response." };
     } catch (error) {
       return { ok: false, error: error.message || "Extension error." };
     }
@@ -244,11 +290,59 @@
     const res = await send("GET_STATE", { force });
     if (!res.ok) {
       els.friendsLoading.classList.add("hidden");
-      showAlert(res.error || "Could not load extension state.", "error", 0);
+      showAlert(res.error || "Could not load state.", "error", 0);
       return;
     }
     renderState(res);
   }
+
+  async function initThemeAndCache() {
+    try {
+      themeMode = await storage.getThemeMode();
+      lastPageTheme = await storage.getDetectedPageTheme();
+      rankCache = await storage.getRankCache();
+    } catch {
+      themeMode = "auto";
+    }
+    applyTheme();
+  }
+
+  // Theme switch listeners
+  for (const btn of els.themeButtons) {
+    btn.addEventListener("click", async () => {
+      const next = btn.getAttribute("data-theme-mode");
+      themeMode = await storage.setThemeMode(next);
+      applyTheme();
+    });
+  }
+
+  // React to system color scheme changes while in Auto with no detected page theme
+  try {
+    const mq = window.matchMedia("(prefers-color-scheme: dark)");
+    if (mq && typeof mq.addEventListener === "function") {
+      mq.addEventListener("change", () => applyTheme());
+    }
+  } catch {
+    // Ignore
+  }
+
+  // React immediately to storage changes (theme or newly cached ranks)
+  browserApi.storage.onChanged((changes) => {
+    if (changes.cfg_theme_mode) {
+      themeMode = utils.normalizeThemeMode(changes.cfg_theme_mode.newValue);
+      applyTheme();
+    }
+    if (changes.cfg_detected_page_theme) {
+      const val = changes.cfg_detected_page_theme.newValue;
+      lastPageTheme = val === "light" || val === "dark" ? val : null;
+      applyTheme();
+    }
+    if (changes.cfg_rank_cache && changes.cfg_rank_cache.newValue) {
+      rankCache = changes.cfg_rank_cache.newValue;
+      renderVerifiedHandle();
+      if (state) renderFriends(state.friends || []);
+    }
+  });
 
   // Event listeners
   els.verifyStartForm.addEventListener("submit", async (e) => {
@@ -256,7 +350,7 @@
     clearAlert();
     const handle = els.handleInput.value.trim();
     if (!utils.isValidHandle(handle)) {
-      showAlert("Enter a valid Codeforces handle (3-24 characters).", "error");
+      showAlert("Enter a valid handle (3-24 characters).", "error");
       return;
     }
 
@@ -272,7 +366,7 @@
       return;
     }
 
-    showAlert("Code generated! Paste it in your Codeforces settings.", "success");
+    showAlert("Code ready. Paste it in your Codeforces settings.", "success");
     await loadState(false);
   });
 
@@ -286,7 +380,7 @@
         els.copyCodeBtn.textContent = "Copy";
       }, 1500);
     } catch {
-      showAlert("Could not copy automatically. Please select and copy the code.", "info");
+      showAlert("Select and copy the code manually.", "info");
     }
   });
 
@@ -295,7 +389,7 @@
     if (!state || !state.pendingVerification) return;
 
     els.finishVerifyBtn.disabled = true;
-    els.finishVerifyBtn.textContent = "Checking Codeforces...";
+    els.finishVerifyBtn.textContent = "Checking...";
 
     const res = await send("VERIFY_FINISH", {
       handle: state.pendingVerification.handle,
@@ -306,11 +400,11 @@
     els.finishVerifyBtn.textContent = "Check & Verify";
 
     if (!res.ok) {
-      showAlert(res.error || "Verification failed. Check your profile settings and try again.", "error", 7000);
+      showAlert(res.error || "Verification failed. Try again.", "error", 7000);
       return;
     }
 
-    showAlert(`Verified as ${res.session.handle}! You can now remove the code from Codeforces.`, "success", 7000);
+    showAlert("Thanks for joining the club ❤️", "success", 7000);
     await loadState(true);
   });
 
@@ -322,19 +416,19 @@
 
   els.logoutBtn.addEventListener("click", async () => {
     els.logoutBtn.disabled = true;
-    els.logoutBtn.textContent = "Logging out...";
+    els.logoutBtn.textContent = "...";
     const res = await send("LOGOUT");
     els.logoutBtn.disabled = false;
     els.logoutBtn.textContent = "Logout";
     els.deleteConfirmBox.classList.add("hidden");
     if (res && res.serverRevoked === false) {
       showAlert(
-        `Logged out locally, but could not revoke your token on the server (${res.warning || "offline"}).`,
+        `Logged out here, but could not confirm logout online (${res.warning || "offline"}).`,
         "error",
         8000
       );
     } else {
-      showAlert("Logged out and revoked this browser's session.", "info", 3000);
+      showAlert("Logged out.", "info", 3000);
     }
     await loadState(false);
   });
@@ -352,13 +446,13 @@
     els.confirmDeleteBtn.textContent = "Deleting...";
     const res = await send("DELETE_ACCOUNT");
     els.confirmDeleteBtn.disabled = false;
-    els.confirmDeleteBtn.textContent = "Yes, Delete";
+    els.confirmDeleteBtn.textContent = "Yes, delete";
     els.deleteConfirmBox.classList.add("hidden");
     if (!res.ok) {
-      showAlert(res.error || "Could not delete account data.", "error", 7000);
+      showAlert(res.error || "Could not delete account.", "error", 7000);
       return;
     }
-    showAlert("Your Friend'sClub account and synced data were deleted.", "success", 5000);
+    showAlert("Account and synced friends deleted.", "success", 5000);
     await loadState(false);
   });
 
@@ -366,5 +460,5 @@
     await loadState(true);
   });
 
-  loadState(false);
+  initThemeAndCache().then(() => loadState(false));
 })();

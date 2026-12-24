@@ -11,8 +11,11 @@
  */
 import type { SupabaseClient } from "./db.ts";
 import { sha256Hex } from "./crypto.ts";
+import { fetchCodeforcesUser } from "./codeforces.ts";
 import { getClientIp } from "./validation.ts";
 import { checkRateLimitStatus } from "./rate-limit.ts";
+
+const REG_CHECK_INTERVAL_MS = 24 * 60 * 60 * 1000; // 24 hours
 
 export interface AuthenticatedUser {
   handle: string;
@@ -90,17 +93,68 @@ export async function authenticateRequest(
     return { status: "unauthorized", message: "Account is not verified. Please verify again." };
   }
 
+  const storedRegTime =
+    userRow.registration_time_seconds !== null && typeof userRow.registration_time_seconds !== "undefined"
+      ? Number(userRow.registration_time_seconds)
+      : null;
+  let regCheckedAt = userRow.reg_checked_at || null;
+
+  // Periodically re-check registration_time_seconds against Codeforces so an
+  // old owner's session stops working once a released handle is re-registered.
+  if (storedRegTime !== null) {
+    const lastCheckMs = regCheckedAt ? Date.parse(regCheckedAt) : NaN;
+    const isStale = !Number.isFinite(lastCheckMs) || Date.now() - lastCheckMs >= REG_CHECK_INTERVAL_MS;
+    if (isStale) {
+      let cfUser = null;
+      try {
+        cfUser = await fetchCodeforcesUser(userRow.handle, db);
+      } catch {
+        // Transient Codeforces/quota outage: do not falsely revoke a valid session.
+        cfUser = null;
+      }
+
+      if (cfUser) {
+        const liveRegTime =
+          typeof cfUser.registrationTimeSeconds === "number" &&
+          Number.isFinite(cfUser.registrationTimeSeconds)
+            ? Math.floor(cfUser.registrationTimeSeconds)
+            : null;
+
+        if (liveRegTime !== null && liveRegTime !== storedRegTime) {
+          const { error: resetErr } = await db.rpc("reset_user_for_reregistration", {
+            p_handle: userRow.handle,
+            p_new_reg_time: liveRegTime,
+          });
+          if (resetErr) {
+            console.error("authenticateRequest reset rpc error:", resetErr.message);
+            return { status: "error", message: "Authentication service temporarily unavailable." };
+          }
+          return {
+            status: "unauthorized",
+            message: "This Codeforces handle appears to have been re-registered. Please verify again.",
+          };
+        }
+
+        const nowIso = new Date().toISOString();
+        const { error: touchErr } = await db
+          .from("users")
+          .update({ reg_checked_at: nowIso })
+          .eq("handle", userRow.handle);
+        if (!touchErr) {
+          regCheckedAt = nowIso;
+        }
+      }
+    }
+  }
+
   return {
     status: "ok",
     user: {
       handle: userRow.handle,
       verifiedAt: userRow.verified_at,
       tokenHash,
-      registrationTimeSeconds:
-        userRow.registration_time_seconds !== null && typeof userRow.registration_time_seconds !== "undefined"
-          ? Number(userRow.registration_time_seconds)
-          : null,
-      regCheckedAt: userRow.reg_checked_at || null,
+      registrationTimeSeconds: storedRegTime,
+      regCheckedAt,
     },
   };
 }

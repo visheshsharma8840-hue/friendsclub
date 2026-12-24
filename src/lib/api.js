@@ -7,7 +7,7 @@
   async function request(endpoint, options = {}) {
     const config = globalThis.CFG_CONFIG;
     if (!config.isCloudConfigured()) {
-      const err = new Error("Backend is not configured yet. Add your Supabase URL and anon key in src/lib/config.js.");
+      const err = new Error("This feature is unavailable right now.");
       err.code = "NOT_CONFIGURED";
       throw err;
     }
@@ -28,6 +28,8 @@
     const timer = setTimeout(() => controller.abort(), config.REQUEST_TIMEOUT_MS);
 
     let response;
+    let payload = null;
+    let parseFailed = false;
     try {
       response = await fetch(url, {
         method,
@@ -35,6 +37,15 @@
         body: body ? JSON.stringify(body) : undefined,
         signal: controller.signal,
       });
+      try {
+        payload = await response.json();
+      } catch (jsonError) {
+        if (jsonError && jsonError.name === "AbortError") {
+          throw jsonError;
+        }
+        payload = null;
+        parseFailed = true;
+      }
     } catch (error) {
       if (error && error.name === "AbortError") {
         const err = new Error("Request timed out. Please check your internet connection.");
@@ -46,15 +57,6 @@
       throw err;
     } finally {
       clearTimeout(timer);
-    }
-
-    let payload = null;
-    let parseFailed = false;
-    try {
-      payload = await response.json();
-    } catch {
-      payload = null;
-      parseFailed = true;
     }
 
     if (!response.ok) {

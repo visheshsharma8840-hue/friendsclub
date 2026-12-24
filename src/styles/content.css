@@ -1,454 +1,586 @@
 /*
  * Friend'sClub — Content Script Styles
  *
- * Every class uses the unique `.cfg-` prefix to prevent style conflicts
- * with Codeforces' own CSS. Theme matches GitHub Dark + Codeforces identity.
+ * Scoped with `.cfg-` prefix to avoid conflicts with Codeforces CSS.
+ * Matches Codeforces' plain, compact light and dark aesthetics with
+ * explicit text and background colors on every element (no pills, glows,
+ * shadows, or animations).
  */
+
+.cfg-see-who-btn,
+.cfg-panel,
+.cfg-sync-banner,
+.cfg-toast-container,
+.cfg-see-who-btn[data-cfg-theme="light"],
+.cfg-panel[data-cfg-theme="light"],
+.cfg-sync-banner[data-cfg-theme="light"],
+.cfg-toast-container[data-cfg-theme="light"] {
+  --cfg-font: "Helvetica Neue", Helvetica, Arial, Verdana, sans-serif;
+  --cfg-bg: #ffffff;
+  --cfg-bg-alt: #f4f4f4;
+  --cfg-bg-subtle: #fafafa;
+  --cfg-border: #b9b9b9;
+  --cfg-border-soft: #d4d4d4;
+  --cfg-text: #222222;
+  --cfg-text-muted: #595959;
+  --cfg-link: #0000cc;
+  --cfg-link-hover: #000099;
+  --cfg-btn-bg: #efefef;
+  --cfg-btn-text: #222222;
+  --cfg-btn-border: #a6a6a6;
+  --cfg-btn-hover-bg: #e0e0e0;
+  --cfg-btn-disabled-bg: #f5f5f5;
+  --cfg-btn-disabled-text: #888888;
+  --cfg-btn-primary-bg: #3b5998;
+  --cfg-btn-primary-text: #ffffff;
+  --cfg-btn-primary-border: #2c4a82;
+  --cfg-btn-primary-hover-bg: #2f4b82;
+  --cfg-error-bg: #fff2f2;
+  --cfg-error-border: #d9a0a0;
+  --cfg-error-text: #a80000;
+  --cfg-success-text: #006600;
+  --cfg-warning-bg: #fffbe6;
+  --cfg-warning-border: #cbb96a;
+  --cfg-warning-text: #6e5600;
+
+  /* Codeforces rank colors (readable on white/light backgrounds) */
+  --cfg-rank-unrated: #222222;
+  --cfg-rank-newbie: #636363;
+  --cfg-rank-pupil: #007a00;
+  --cfg-rank-specialist: #027870;
+  --cfg-rank-expert: #0000cc;
+  --cfg-rank-cm: #990099;
+  --cfg-rank-master: #b85d00;
+  --cfg-rank-gm: #cc0000;
+  --cfg-lgm-first: #000000;
+}
+
+.cfg-see-who-btn[data-cfg-theme="dark"],
+.cfg-panel[data-cfg-theme="dark"],
+.cfg-sync-banner[data-cfg-theme="dark"],
+.cfg-toast-container[data-cfg-theme="dark"] {
+  --cfg-bg: #1c1d21;
+  --cfg-bg-alt: #26282e;
+  --cfg-bg-subtle: #212328;
+  --cfg-border: #4f545e;
+  --cfg-border-soft: #3a3e46;
+  --cfg-text: #e8e8ea;
+  --cfg-text-muted: #adb1ba;
+  --cfg-link: #7ab0ff;
+  --cfg-link-hover: #a5c9ff;
+  --cfg-btn-bg: #30333b;
+  --cfg-btn-text: #e8e8ea;
+  --cfg-btn-border: #5a606b;
+  --cfg-btn-hover-bg: #3e424c;
+  --cfg-btn-disabled-bg: #24262b;
+  --cfg-btn-disabled-text: #858a94;
+  --cfg-btn-primary-bg: #3560a3;
+  --cfg-btn-primary-text: #ffffff;
+  --cfg-btn-primary-border: #4d78ba;
+  --cfg-btn-primary-hover-bg: #4270b8;
+  --cfg-error-bg: #382022;
+  --cfg-error-border: #96484c;
+  --cfg-error-text: #ff9e9e;
+  --cfg-success-text: #7ae07e;
+  --cfg-warning-bg: #332c19;
+  --cfg-warning-border: #8a7536;
+  --cfg-warning-text: #ffd970;
+
+  /* Codeforces rank colors (readable on dark backgrounds) */
+  --cfg-rank-unrated: #e8e8ea;
+  --cfg-rank-newbie: #adb2bc;
+  --cfg-rank-pupil: #52d95d;
+  --cfg-rank-specialist: #3ddcd2;
+  --cfg-rank-expert: #75aaff;
+  --cfg-rank-cm: #e370ff;
+  --cfg-rank-master: #ffac42;
+  --cfg-rank-gm: #ff5c5c;
+  --cfg-lgm-first: #ffffff;
+}
+
+/* --- Buttons --- */
 
 .cfg-btn {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  gap: 6px;
-  padding: 6px 14px;
-  border-radius: 6px;
-  border: 1px solid #30363d;
-  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
-  font-size: 13px;
+  padding: 4px 10px;
+  border-radius: 3px;
+  border: 1px solid var(--cfg-btn-border);
+  background-color: var(--cfg-btn-bg);
+  color: var(--cfg-btn-text);
+  font-family: var(--cfg-font);
+  font-size: 12px;
   font-weight: 600;
+  line-height: 1.4;
   cursor: pointer;
-  transition: background-color 0.16s ease, border-color 0.16s ease, color 0.16s ease, transform 0.1s ease;
   text-decoration: none;
   user-select: none;
   box-sizing: border-box;
+  box-shadow: none;
+}
+
+.cfg-btn:hover:not(:disabled) {
+  background-color: var(--cfg-btn-hover-bg);
+  color: var(--cfg-btn-text);
 }
 
 .cfg-btn:focus-visible {
-  outline: 2px solid #58a6ff;
-  outline-offset: 2px;
-}
-
-.cfg-btn:active:not(:disabled) {
-  transform: translateY(1px);
+  outline: 2px solid var(--cfg-link);
+  outline-offset: 1px;
 }
 
 .cfg-btn:disabled {
-  opacity: 0.65;
+  background-color: var(--cfg-btn-disabled-bg);
+  border-color: var(--cfg-border-soft);
+  color: var(--cfg-btn-disabled-text);
   cursor: not-allowed;
 }
 
 .cfg-btn-primary {
-  background-color: #1f6feb;
-  border-color: rgba(240, 246, 252, 0.14);
-  color: #ffffff;
+  background-color: var(--cfg-btn-primary-bg);
+  border-color: var(--cfg-btn-primary-border);
+  color: var(--cfg-btn-primary-text);
 }
 
 .cfg-btn-primary:hover:not(:disabled) {
-  background-color: #388bfd;
-  border-color: #58a6ff;
+  background-color: var(--cfg-btn-primary-hover-bg);
+  color: var(--cfg-btn-primary-text);
+}
+
+.cfg-btn-primary:disabled {
+  background-color: var(--cfg-btn-disabled-bg);
+  border-color: var(--cfg-border-soft);
+  color: var(--cfg-btn-disabled-text);
 }
 
 .cfg-btn-ghost {
-  padding: 4px 10px;
-  font-size: 12px;
+  padding: 3px 8px;
+  font-size: 11px;
   font-weight: 500;
-  color: #e6edf3;
-  background-color: #161b22;
-  border: 1px solid #30363d;
-  border-radius: 6px;
+  background-color: var(--cfg-btn-bg);
+  color: var(--cfg-btn-text);
+  border: 1px solid var(--cfg-btn-border);
 }
 
 .cfg-btn-ghost:hover:not(:disabled) {
-  border-color: #58a6ff;
-  color: #58a6ff;
+  background-color: var(--cfg-btn-hover-bg);
+  color: var(--cfg-btn-text);
 }
 
-/* Compact "See who" trigger next to "Friend of: N users" */
+/* --- Compact "See who" trigger next to "Friend of: N users" --- */
 
 .cfg-see-who-btn {
   display: inline-flex;
   align-items: center;
-  gap: 5px;
-  margin-left: 8px;
-  padding: 2px 9px;
-  border-radius: 999px;
-  border: 1px solid #30363d;
-  background-color: #0d1117;
-  color: #58a6ff;
-  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+  margin-left: 6px;
+  padding: 1px 7px;
+  border-radius: 3px;
+  border: 1px solid var(--cfg-btn-border);
+  background-color: var(--cfg-btn-bg);
+  color: var(--cfg-btn-text);
+  font-family: var(--cfg-font);
   font-size: 11px;
   font-weight: 600;
-  line-height: 1.5;
+  line-height: 1.45;
   vertical-align: middle;
   cursor: pointer;
-  transition: background-color 0.15s ease, border-color 0.15s ease, color 0.15s ease;
+  box-shadow: none;
 }
 
-.cfg-see-who-btn:hover {
-  background-color: #161b22;
-  border-color: #58a6ff;
-  color: #79c0ff;
+.cfg-see-who-btn:hover:not(:disabled) {
+  background-color: var(--cfg-btn-hover-bg);
+  color: var(--cfg-btn-text);
 }
 
 .cfg-see-who-btn[aria-expanded="true"] {
-  background-color: #1f6feb;
-  border-color: #58a6ff;
-  color: #ffffff;
+  background-color: var(--cfg-btn-primary-bg);
+  border-color: var(--cfg-btn-primary-border);
+  color: var(--cfg-btn-primary-text);
 }
 
-.cfg-see-who-btn[aria-expanded="true"]:hover {
-  background-color: #388bfd;
-  border-color: #79c0ff;
-  color: #ffffff;
+.cfg-see-who-btn[aria-expanded="true"]:hover:not(:disabled) {
+  background-color: var(--cfg-btn-primary-hover-bg);
+  color: var(--cfg-btn-primary-text);
 }
 
 .cfg-see-who-btn:focus-visible {
-  outline: 2px solid #58a6ff;
-  outline-offset: 2px;
+  outline: 2px solid var(--cfg-link);
+  outline-offset: 1px;
 }
 
-/* --- Incoming Friends Panel (Owner-Only) --- */
+/* --- Incoming Friends Panel --- */
 
 .cfg-panel {
-  margin-top: 10px;
-  margin-bottom: 12px;
-  padding: 14px 16px;
-  background-color: #0d1117;
-  border: 1px solid #30363d;
-  border-radius: 8px;
-  color: #e6edf3;
-  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
-  font-size: 13px;
-  line-height: 1.5;
+  margin-top: 8px;
+  margin-bottom: 10px;
+  padding: 10px 12px;
+  background-color: var(--cfg-bg);
+  border: 1px solid var(--cfg-border);
+  border-radius: 4px;
+  color: var(--cfg-text);
+  font-family: var(--cfg-font);
+  font-size: 12px;
+  line-height: 1.45;
   box-sizing: border-box;
-  animation: cfg-fade-in 0.2s ease;
+  box-shadow: none;
 }
 
 .cfg-panel-header {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 12px;
-  padding-bottom: 10px;
-  border-bottom: 1px solid #30363d;
+  gap: 8px;
+  padding-bottom: 6px;
+  border-bottom: 1px solid var(--cfg-border-soft);
+  background-color: var(--cfg-bg);
+  color: var(--cfg-text);
   flex-wrap: wrap;
 }
 
 .cfg-panel-title-wrap {
   display: flex;
   align-items: center;
-  gap: 8px;
-  flex-wrap: wrap;
+  gap: 6px;
+  background-color: var(--cfg-bg);
+  color: var(--cfg-text);
 }
 
 .cfg-panel-title {
   margin: 0;
   padding: 0;
-  font-size: 14.5px;
-  font-weight: 600;
-  color: #e6edf3;
-  letter-spacing: -0.01em;
-}
-
-.cfg-count-badge {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  min-width: 22px;
-  height: 20px;
-  padding: 0 7px;
-  border-radius: 999px;
-  background-color: rgba(88, 166, 255, 0.16);
-  border: 1px solid rgba(88, 166, 255, 0.35);
-  color: #58a6ff;
-  font-size: 12px;
-  font-weight: 600;
-}
-
-.cfg-private-pill {
-  font-size: 11px;
-  font-weight: 500;
-  color: #3fb950;
-  background-color: rgba(63, 185, 80, 0.12);
-  border: 1px solid rgba(63, 185, 80, 0.3);
-  border-radius: 999px;
-  padding: 2px 8px;
+  font-family: var(--cfg-font);
+  font-size: 13px;
+  font-weight: 700;
+  background-color: var(--cfg-bg);
+  color: var(--cfg-text);
 }
 
 .cfg-panel-actions {
   display: flex;
   align-items: center;
-  gap: 8px;
-}
-
-.cfg-meta-time {
-  font-size: 11px;
-  color: #8b949e;
-}
-
-.cfg-summary-line {
-  margin: 0 0 10px 0;
-  padding: 6px 10px;
-  border-radius: 6px;
-  background-color: #161b22;
-  border: 1px solid #30363d;
-  color: #8b949e;
-  font-size: 12px;
-  font-weight: 500;
-}
-
-.cfg-summary-highlight {
-  color: #e6edf3;
-  font-weight: 600;
+  gap: 6px;
+  background-color: var(--cfg-bg);
+  color: var(--cfg-text);
 }
 
 .cfg-panel-body {
-  padding-top: 10px;
+  padding-top: 8px;
+  background-color: var(--cfg-bg);
+  color: var(--cfg-text);
+}
+
+.cfg-summary-line {
+  margin: 0 0 8px 0;
+  padding: 0;
+  background-color: var(--cfg-bg);
+  color: var(--cfg-text-muted);
+  font-size: 12px;
+}
+
+.cfg-summary-highlight {
+  color: var(--cfg-text);
+  background-color: var(--cfg-bg);
+  font-weight: 700;
 }
 
 .cfg-incoming-list {
   display: flex;
   flex-wrap: wrap;
-  gap: 8px;
+  gap: 5px;
   list-style: none;
   margin: 0;
   padding: 0;
+  background-color: var(--cfg-bg);
+  color: var(--cfg-text);
 }
 
 .cfg-incoming-item {
   margin: 0;
   padding: 0;
+  background-color: var(--cfg-bg);
+  color: var(--cfg-text);
 }
 
 .cfg-handle-chip {
   display: inline-flex;
   align-items: center;
-  gap: 6px;
-  padding: 5px 11px;
-  background-color: #161b22;
-  border: 1px solid #30363d;
-  border-radius: 6px;
-  color: #58a6ff !important;
+  gap: 4px;
+  padding: 2px 7px;
+  background-color: var(--cfg-bg-alt) !important;
+  border: 1px solid var(--cfg-border-soft);
+  border-radius: 3px;
+  color: var(--cfg-link) !important;
   text-decoration: none !important;
-  font-size: 13px;
-  font-weight: 500;
-  transition: border-color 0.15s ease, background-color 0.15s ease, transform 0.12s ease;
+  font-family: var(--cfg-font);
+  font-size: 12px;
+  font-weight: 700;
+  line-height: 1.4;
 }
 
 .cfg-handle-chip:hover {
-  background-color: rgba(88, 166, 255, 0.12);
-  border-color: #58a6ff;
-  transform: translateY(-1px);
+  background-color: var(--cfg-btn-hover-bg) !important;
+  border-color: var(--cfg-border);
+  text-decoration: underline !important;
 }
 
 .cfg-handle-chip-index {
-  color: #8b949e;
+  color: var(--cfg-text-muted);
   font-size: 11px;
   font-weight: 400;
 }
 
+/* Invite block inside "See who" panel */
+
+.cfg-invite-box {
+  margin-top: 10px;
+  padding: 8px 10px;
+  border-top: 1px solid var(--cfg-border-soft);
+  background-color: var(--cfg-bg-subtle);
+  color: var(--cfg-text);
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 5px;
+}
+
+.cfg-invite-text {
+  margin: 0;
+  font-size: 12px;
+  background-color: var(--cfg-bg-subtle);
+  color: var(--cfg-text);
+}
+
+.cfg-invite-sub {
+  margin: 0;
+  font-size: 11px;
+  background-color: var(--cfg-bg-subtle);
+  color: var(--cfg-text-muted);
+}
+
+/* States */
+
 .cfg-state-box {
-  padding: 16px 12px;
+  padding: 10px;
   text-align: center;
-  color: #8b949e;
-  background-color: #161b22;
-  border: 1px dashed #30363d;
-  border-radius: 6px;
+  color: var(--cfg-text-muted);
+  background-color: var(--cfg-bg-alt);
+  border: 1px solid var(--cfg-border-soft);
+  border-radius: 3px;
   display: flex;
   flex-direction: column;
   align-items: center;
-  gap: 8px;
+  gap: 6px;
 }
 
 .cfg-state-error {
-  border-style: solid;
-  border-color: rgba(248, 81, 73, 0.45);
-  background-color: rgba(248, 81, 73, 0.08);
-  color: #f85149;
+  border-color: var(--cfg-error-border);
+  background-color: var(--cfg-error-bg);
+  color: var(--cfg-error-text);
+}
+
+.cfg-meta-time {
+  font-size: 11px;
+  color: var(--cfg-text-muted);
+  background-color: transparent;
 }
 
 .cfg-loading-row {
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  gap: 8px;
-  padding: 14px;
-  color: #8b949e;
-}
-
-.cfg-spinner {
-  width: 14px;
-  height: 14px;
-  border: 2px solid #30363d;
-  border-top-color: #58a6ff;
-  border-radius: 50%;
-  animation: cfg-spin 0.7s linear infinite;
+  padding: 10px;
+  text-align: center;
+  background-color: var(--cfg-bg);
+  color: var(--cfg-text-muted);
+  font-size: 12px;
 }
 
 .cfg-warning-banner {
-  margin-bottom: 10px;
-  padding: 6px 10px;
-  font-size: 12px;
-  border-radius: 6px;
-  background-color: rgba(210, 153, 34, 0.12);
-  border: 1px solid rgba(210, 153, 34, 0.35);
-  color: #e3b341;
+  margin-bottom: 8px;
+  padding: 5px 8px;
+  font-size: 11.5px;
+  border-radius: 3px;
+  background-color: var(--cfg-warning-bg);
+  border: 1px solid var(--cfg-warning-border);
+  color: var(--cfg-warning-text);
 }
 
 /* --- /friends Sync Banner --- */
 
 .cfg-sync-banner {
-  margin: 0 0 14px 0;
-  padding: 14px 16px;
-  background-color: #0d1117;
-  border: 1px solid #30363d;
-  border-radius: 8px;
-  color: #e6edf3;
-  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
-  font-size: 13px;
+  margin: 0 0 12px 0;
+  padding: 10px 12px;
+  background-color: var(--cfg-bg);
+  border: 1px solid var(--cfg-border);
+  border-radius: 4px;
+  color: var(--cfg-text);
+  font-family: var(--cfg-font);
+  font-size: 12px;
   line-height: 1.45;
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 14px;
+  gap: 12px;
   flex-wrap: wrap;
   box-sizing: border-box;
-  animation: cfg-fade-in 0.2s ease;
+  box-shadow: none;
 }
 
 .cfg-sync-copy {
   display: flex;
   flex-direction: column;
-  gap: 4px;
+  gap: 3px;
   flex: 1;
-  min-width: 240px;
-}
-
-.cfg-sync-title-row {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  flex-wrap: wrap;
+  min-width: 220px;
+  background-color: var(--cfg-bg);
+  color: var(--cfg-text);
 }
 
 .cfg-sync-title {
   margin: 0;
-  font-size: 14px;
-  font-weight: 600;
-  color: #e6edf3;
-}
-
-.cfg-mode-tag {
-  font-size: 11px;
-  font-weight: 500;
-  padding: 2px 7px;
-  border-radius: 999px;
-  background-color: #161b22;
-  border: 1px solid #30363d;
-  color: #8b949e;
+  padding: 0;
+  font-family: var(--cfg-font);
+  font-size: 13px;
+  font-weight: 700;
+  background-color: var(--cfg-bg);
+  color: var(--cfg-text);
 }
 
 .cfg-sync-consent {
   margin: 0;
+  padding: 0;
   font-size: 12px;
-  color: #8b949e;
+  background-color: var(--cfg-bg);
+  color: var(--cfg-text);
+}
+
+.cfg-sync-sub {
+  margin: 0;
+  padding: 0;
+  font-size: 11px;
+  background-color: var(--cfg-bg);
+  color: var(--cfg-text-muted);
 }
 
 .cfg-sync-status {
   margin: 2px 0 0 0;
-  font-size: 12px;
-  font-weight: 500;
+  padding: 0;
+  font-size: 11.5px;
+  font-weight: 600;
+  background-color: var(--cfg-bg);
 }
 
 .cfg-sync-status-success {
-  color: #3fb950;
+  color: var(--cfg-success-text);
 }
 
 .cfg-sync-status-error {
-  color: #f85149;
+  color: var(--cfg-error-text);
 }
 
 .cfg-sync-status-info {
-  color: #58a6ff;
+  color: var(--cfg-text-muted);
 }
 
 .cfg-sync-status-warning {
-  color: #e3b341;
+  color: var(--cfg-warning-text);
 }
 
 .cfg-sync-actions {
   display: flex;
   align-items: center;
-  gap: 8px;
+  gap: 6px;
+  background-color: var(--cfg-bg);
+  color: var(--cfg-text);
 }
 
 /* --- Toast notification --- */
 
 .cfg-toast-container {
   position: fixed;
-  right: 18px;
-  bottom: 18px;
+  right: 16px;
+  bottom: 16px;
   z-index: 2147483000;
   display: flex;
   flex-direction: column;
-  gap: 8px;
+  gap: 6px;
   pointer-events: none;
-  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+  font-family: var(--cfg-font);
 }
 
 .cfg-toast {
-  padding: 10px 14px;
-  border-radius: 6px;
-  border: 1px solid #30363d;
-  background-color: #161b22;
-  color: #e6edf3;
-  font-size: 13px;
-  font-weight: 500;
-  box-shadow: 0 8px 24px rgba(1, 4, 9, 0.55);
-  animation: cfg-toast-in 0.2s ease;
-  transition: opacity 0.2s ease, transform 0.2s ease;
-  max-width: 320px;
+  padding: 7px 11px;
+  border-radius: 3px;
+  border: 1px solid var(--cfg-border);
+  background-color: var(--cfg-bg);
+  color: var(--cfg-text);
+  font-size: 12px;
+  font-weight: 600;
+  max-width: 300px;
+  box-shadow: none;
 }
 
 .cfg-toast-success {
-  border-color: rgba(63, 185, 80, 0.55);
-  color: #3fb950;
+  border-color: var(--cfg-success-text);
+  color: var(--cfg-success-text);
 }
 
 .cfg-toast-error {
-  border-color: rgba(248, 81, 73, 0.55);
-  color: #f85149;
+  border-color: var(--cfg-error-border);
+  background-color: var(--cfg-error-bg);
+  color: var(--cfg-error-text);
 }
 
 .cfg-toast-hide {
-  opacity: 0;
-  transform: translateY(6px);
+  display: none;
 }
 
-@keyframes cfg-spin {
-  to {
-    transform: rotate(360deg);
-  }
+/* --- Codeforces Rank Colors --- */
+
+.cfg-panel .cfg-rank-unrated,
+.cfg-rank-unrated {
+  color: var(--cfg-rank-unrated);
 }
 
-@keyframes cfg-fade-in {
-  from {
-    opacity: 0;
-    transform: translateY(4px);
-  }
-  to {
-    opacity: 1;
-    transform: translateY(0);
-  }
+.cfg-panel .cfg-rank-newbie,
+.cfg-rank-newbie {
+  color: var(--cfg-rank-newbie);
 }
 
-@keyframes cfg-toast-in {
-  from {
-    opacity: 0;
-    transform: translateY(10px);
-  }
-  to {
-    opacity: 1;
-    transform: translateY(0);
-  }
+.cfg-panel .cfg-rank-pupil,
+.cfg-rank-pupil {
+  color: var(--cfg-rank-pupil);
+}
+
+.cfg-panel .cfg-rank-specialist,
+.cfg-rank-specialist {
+  color: var(--cfg-rank-specialist);
+}
+
+.cfg-panel .cfg-rank-expert,
+.cfg-rank-expert {
+  color: var(--cfg-rank-expert);
+}
+
+.cfg-panel .cfg-rank-candidate-master,
+.cfg-rank-candidate-master {
+  color: var(--cfg-rank-cm);
+}
+
+.cfg-panel .cfg-rank-master,
+.cfg-rank-master {
+  color: var(--cfg-rank-master);
+}
+
+.cfg-panel .cfg-rank-grandmaster,
+.cfg-rank-grandmaster {
+  color: var(--cfg-rank-gm);
+}
+
+.cfg-panel .cfg-rank-legendary-grandmaster,
+.cfg-rank-legendary-grandmaster {
+  color: var(--cfg-rank-gm);
+}
+
+.cfg-panel .cfg-rank-legendary-grandmaster .cfg-lgm-first,
+.cfg-rank-legendary-grandmaster .cfg-lgm-first {
+  color: var(--cfg-lgm-first);
 }

@@ -2,8 +2,8 @@
   "manifest_version": 3,
   "name": "Friend'sClub",
   "short_name": "Friend'sClub",
-  "version": "1.1.0",
-  "description": "Explicitly sync your Codeforces friends list and privately see who has added you on your own profile. Owner-only privacy enforced by the server.",
+  "version": "1.2.0",
+  "description": "Sync your Codeforces friends and see who added you on your own profile.",
   "icons": {
     "16": "icons/icon-16.png",
     "32": "icons/icon-32.png",
@@ -37,6 +37,7 @@
       "js": [
         "lib/browser-api.js",
         "lib/utils.js",
+        "lib/storage.js",
         "content.js"
       ],
       "css": [

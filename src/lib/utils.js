@@ -129,13 +129,292 @@
     return node;
   }
 
-  const SYNC_CONSENT_TEXT =
-    "Your Codeforces friends list will be uploaded so those users can see you added them if they verify their account.";
+  // Single source of truth for the invite link shown in the "See who" panel.
+  // Button and invite line stay hidden while this string is empty.
+  const STORE_URL = "";
+
+  const SYNC_CONSENT_MAIN =
+    "Sync your friends. It's a club rule. Verified members you add can see that you added them.";
+  const SYNC_CONSENT_SUB = "Your Codeforces friends list is uploaded.";
+  const SYNC_CONSENT_TEXT = SYNC_CONSENT_MAIN;
 
   const LOCAL_SYNC_NOTICE_TEXT =
-    "Local Mode: your Codeforces friends list will be saved only in this browser and will not be uploaded.";
+    "Saved in this browser only. Not uploaded.";
 
   const MAX_SYNC_HANDLES = 1000;
+  const RANK_CACHE_TTL_MS = 24 * 60 * 60 * 1000; // 24 hours
+  const RANK_FETCH_DELAY_MS = 2000; // Minimum 2s between Codeforces API calls
+  const RANK_BATCH_SIZE = 50;
+
+  function normalizeThemeMode(mode) {
+    if (mode === "light" || mode === "dark" || mode === "auto") return mode;
+    return "auto";
+  }
+
+  function parseRgbColor(cssColor) {
+    if (typeof cssColor !== "string") return null;
+    const trimmed = cssColor.trim().toLowerCase();
+    if (!trimmed || trimmed === "transparent") return { r: 0, g: 0, b: 0, a: 0 };
+
+    const rgbMatch = trimmed.match(/^rgba?\(\s*([\d.]+)\s*,\s*([\d.]+)\s*,\s*([\d.]+)(?:\s*,\s*([\d.]+))?\s*\)$/);
+    if (rgbMatch) {
+      return {
+        r: Number(rgbMatch[1]),
+        g: Number(rgbMatch[2]),
+        b: Number(rgbMatch[3]),
+        a: typeof rgbMatch[4] === "undefined" ? 1 : Number(rgbMatch[4]),
+      };
+    }
+
+    const modernMatch = trimmed.match(/^rgba?\(\s*([\d.]+)\s+([\d.]+)\s+([\d.]+)(?:\s*\/\s*([\d.]+%?))?\s*\)$/);
+    if (modernMatch) {
+      let a = 1;
+      if (modernMatch[4]) {
+        a = modernMatch[4].endsWith("%") ? Number(modernMatch[4].slice(0, -1)) / 100 : Number(modernMatch[4]);
+      }
+      return {
+        r: Number(modernMatch[1]),
+        g: Number(modernMatch[2]),
+        b: Number(modernMatch[3]),
+        a,
+      };
+    }
+
+    const hexMatch = trimmed.match(/^#([0-9a-f]{3}|[0-9a-f]{6})$/);
+    if (hexMatch) {
+      const hex = hexMatch[1];
+      if (hex.length === 3) {
+        return {
+          r: parseInt(hex[0] + hex[0], 16),
+          g: parseInt(hex[1] + hex[1], 16),
+          b: parseInt(hex[2] + hex[2], 16),
+          a: 1,
+        };
+      }
+      return {
+        r: parseInt(hex.slice(0, 2), 16),
+        g: parseInt(hex.slice(2, 4), 16),
+        b: parseInt(hex.slice(4, 6), 16),
+        a: 1,
+      };
+    }
+
+    return null;
+  }
+
+  function isColorDark(rgb) {
+    if (!rgb) return false;
+    const luminance = 0.2126 * rgb.r + 0.7152 * rgb.g + 0.0722 * rgb.b;
+    return luminance < 128;
+  }
+
+  /**
+   * Detect Codeforces' actual rendered theme by inspecting computed background colors
+   * (handles Dark Reader, Stylus, or any other theme extension).
+   */
+  function detectPageTheme(doc, win) {
+    const rootDoc = doc || (typeof document !== "undefined" ? document : null);
+    const rootWin = win || (typeof window !== "undefined" ? window : null);
+    if (!rootDoc || !rootWin || typeof rootWin.getComputedStyle !== "function") {
+      return "light";
+    }
+
+    const candidates = [
+      rootDoc.getElementById ? rootDoc.getElementById("body") : null,
+      rootDoc.body || null,
+      rootDoc.getElementById ? rootDoc.getElementById("pageContent") : null,
+      rootDoc.documentElement || null,
+    ];
+
+    for (const el of candidates) {
+      if (!el) continue;
+      let color;
+      try {
+        color = rootWin.getComputedStyle(el).backgroundColor;
+      } catch {
+        continue;
+      }
+      const rgb = parseRgbColor(color);
+      if (rgb && rgb.a > 0.1) {
+        return isColorDark(rgb) ? "dark" : "light";
+      }
+    }
+
+    return "light";
+  }
+
+  function resolveEffectiveTheme(mode, lastPageTheme, prefersDark) {
+    const normalized = normalizeThemeMode(mode);
+    if (normalized === "light" || normalized === "dark") return normalized;
+    if (lastPageTheme === "light" || lastPageTheme === "dark") return lastPageTheme;
+    return prefersDark ? "dark" : "light";
+  }
+
+  function getRankClass(rank) {
+    if (typeof rank !== "string") return "cfg-rank-unrated";
+    const key = rank.trim().toLowerCase();
+    switch (key) {
+      case "newbie":
+        return "cfg-rank-newbie";
+      case "pupil":
+        return "cfg-rank-pupil";
+      case "specialist":
+        return "cfg-rank-specialist";
+      case "expert":
+        return "cfg-rank-expert";
+      case "candidate master":
+        return "cfg-rank-candidate-master";
+      case "master":
+      case "international master":
+        return "cfg-rank-master";
+      case "grandmaster":
+      case "international grandmaster":
+        return "cfg-rank-grandmaster";
+      case "legendary grandmaster":
+        return "cfg-rank-legendary-grandmaster";
+      default:
+        return "cfg-rank-unrated";
+    }
+  }
+
+  /**
+   * Build safe DOM element for a handle colored by its Codeforces rank.
+   * For legendary grandmaster, wraps the first letter in .cfg-lgm-first.
+   */
+  function createRankHandleNode(handle, rank) {
+    const text = String(handle || "");
+    const cls = getRankClass(rank);
+    if (cls === "cfg-rank-legendary-grandmaster" && text.length > 0) {
+      return createEl("span", { className: cls }, [
+        createEl("span", { className: "cfg-lgm-first", text: text[0] }),
+        text.slice(1),
+      ]);
+    }
+    return createEl("span", { className: cls, text });
+  }
+
+  function extractMissingHandleFromComment(comment) {
+    if (typeof comment !== "string") return null;
+    const match = comment.match(/user\s+with\s+handle\s+([^\s]+)\s+not\s+found/i);
+    if (!match) return null;
+    const candidate = match[1].replace(/[.,;:]+$/, "");
+    return isValidHandle(candidate) ? normalizeHandle(candidate) : null;
+  }
+
+  function buildRankBatchUrl(handles) {
+    const encoded = handles.map((h) => encodeURIComponent(normalizeHandle(h))).join(";");
+    return `https://codeforces.com/api/user.info?handles=${encoded}`;
+  }
+
+  /**
+   * Fetch public Codeforces ranks in batches with minimum spacing between requests.
+   * Handles missing/renamed handles in a batch without losing the rest of the batch,
+   * and stops gracefully on network/rate-limit errors without throwing or endless retries.
+   */
+  async function fetchRanksBatched(handles, options = {}) {
+    const fetchFn = options.fetchFn || (typeof fetch === "function" ? fetch : null);
+    const sleepFn = options.sleepFn || ((ms) => new Promise((resolve) => setTimeout(resolve, ms)));
+    const nowFn = options.nowFn || (() => Date.now());
+    const delayMs = Number.isFinite(options.delayMs) ? Math.max(0, options.delayMs) : RANK_FETCH_DELAY_MS;
+    const batchSize = Number.isFinite(options.batchSize) && options.batchSize > 0
+      ? Math.floor(options.batchSize)
+      : RANK_BATCH_SIZE;
+    const maxRetriesPerBatch = Number.isFinite(options.maxRetriesPerBatch)
+      ? Math.max(0, Math.floor(options.maxRetriesPerBatch))
+      : 10;
+    const onBatch = typeof options.onBatch === "function" ? options.onBatch : null;
+
+    const clean = [
+      ...new Set(
+        (Array.isArray(handles) ? handles : [])
+          .map(normalizeHandle)
+          .filter(isValidHandle)
+      ),
+    ];
+
+    const ranks = {};
+    const attempted = [];
+    if (!fetchFn || clean.length === 0) {
+      return { ranks, attempted, failed: false };
+    }
+
+    let lastRequestAt = Number.isFinite(options.lastRequestAt) ? options.lastRequestAt : 0;
+    let failed = false;
+
+    for (let i = 0; i < clean.length && !failed; i += batchSize) {
+      let batch = clean.slice(i, i + batchSize);
+      let retries = 0;
+
+      while (batch.length > 0) {
+        if (lastRequestAt > 0 && delayMs > 0) {
+          const waitMs = delayMs - (nowFn() - lastRequestAt);
+          if (waitMs > 0) {
+            await sleepFn(waitMs);
+          }
+        }
+
+        lastRequestAt = nowFn();
+        for (const h of batch) {
+          if (!attempted.includes(h)) attempted.push(h);
+        }
+
+        let response;
+        try {
+          response = await fetchFn(buildRankBatchUrl(batch));
+        } catch {
+          failed = true;
+          break;
+        }
+
+        let data = null;
+        try {
+          data = await response.json();
+        } catch {
+          failed = true;
+          break;
+        }
+
+        if (response.ok && data && data.status === "OK" && Array.isArray(data.result)) {
+          const batchRanks = {};
+          const found = new Set();
+          for (const user of data.result) {
+            const h = normalizeHandle(user && user.handle);
+            if (!isValidHandle(h)) continue;
+            found.add(h);
+            const r = typeof user.rank === "string" && user.rank.trim()
+              ? user.rank.trim().toLowerCase()
+              : null;
+            ranks[h] = r;
+            batchRanks[h] = r;
+          }
+          // Any handle requested that wasn't returned stays cached as null (unrated/unknown).
+          for (const h of batch) {
+            if (!found.has(h)) {
+              ranks[h] = null;
+              batchRanks[h] = null;
+            }
+          }
+          if (onBatch) onBatch(batchRanks);
+          break;
+        }
+
+        const missing = extractMissingHandleFromComment(data && data.comment);
+        if (missing && batch.includes(missing) && retries < maxRetriesPerBatch) {
+          retries += 1;
+          ranks[missing] = null;
+          if (onBatch) onBatch({ [missing]: null });
+          batch = batch.filter((h) => h !== missing);
+          continue;
+        }
+
+        // Non-recoverable error (rate limit, 5xx, malformed comment, or retry limit hit).
+        failed = true;
+        break;
+      }
+    }
+
+    return { ranks, attempted, failed, lastRequestAt };
+  }
 
   /**
    * Return true when the URL is a Codeforces friends list page (/friends or /friends/page/N).
@@ -228,6 +507,19 @@
       }
     }
     return null;
+  }
+
+  /**
+   * Return true if the document looks like a real Codeforces /friends page
+   * (contains a friends datatable and is NOT a login/password form).
+   */
+  function hasFriendsTable(doc) {
+    const root = doc || (typeof document !== "undefined" ? document : null);
+    if (!root || typeof root.querySelector !== "function") return false;
+    if (root.querySelector('#enterForm, form[action*="enter"], input[type="password"]')) {
+      return false;
+    }
+    return Boolean(root.querySelector(".datatable table"));
   }
 
   /**
@@ -327,9 +619,25 @@
 
   globalThis.CFG_UTILS = {
     HANDLE_REGEX,
+    STORE_URL,
+    SYNC_CONSENT_MAIN,
+    SYNC_CONSENT_SUB,
     SYNC_CONSENT_TEXT,
     LOCAL_SYNC_NOTICE_TEXT,
     MAX_SYNC_HANDLES,
+    RANK_CACHE_TTL_MS,
+    RANK_FETCH_DELAY_MS,
+    RANK_BATCH_SIZE,
+    normalizeThemeMode,
+    parseRgbColor,
+    isColorDark,
+    detectPageTheme,
+    resolveEffectiveTheme,
+    getRankClass,
+    createRankHandleNode,
+    extractMissingHandleFromComment,
+    buildRankBatchUrl,
+    fetchRanksBatched,
     normalizeHandle,
     isValidHandle,
     extractHandleFromUrl,
@@ -338,6 +646,7 @@
     parseFriendOfCount,
     extractLoggedInHandle,
     findFriendOfListItem,
+    hasFriendsTable,
     extractFriendHandlesFromDocument,
     inspectFriendsPagination,
     extractFriendsPaginationUrls,

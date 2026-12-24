@@ -353,9 +353,41 @@ BEGIN
   UPDATE public.users
      SET token_hash = NULL,
          verified_at = NULL,
-         registration_time_seconds = p_new_reg_time,
+         registration_time_seconds = COALESCE(p_new_reg_time, registration_time_seconds),
          reg_checked_at = now()
    WHERE handle = v_handle;
+END;
+$$;
+
+-- Delete incoming friendships pointing to a handle that were created before
+-- the account's Codeforces registration time (covers released handles reused
+-- even when no earlier user row existed in public.users).
+CREATE OR REPLACE FUNCTION public.cleanup_stale_incoming_friendships(
+  p_handle           TEXT,
+  p_reg_time_seconds BIGINT
+)
+RETURNS INTEGER
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public
+AS $$
+DECLARE
+  v_handle  TEXT := lower(btrim(p_handle));
+  v_removed INTEGER := 0;
+BEGIN
+  IF v_handle IS NULL OR v_handle !~ '^[a-z0-9_.-]{3,24}$' THEN
+    RAISE EXCEPTION 'Invalid handle';
+  END IF;
+  IF p_reg_time_seconds IS NULL OR p_reg_time_seconds <= 0 THEN
+    RETURN 0;
+  END IF;
+
+  DELETE FROM public.friendships
+   WHERE friend = v_handle
+     AND created_at < to_timestamp(p_reg_time_seconds);
+  GET DIAGNOSTICS v_removed = ROW_COUNT;
+
+  RETURN v_removed;
 END;
 $$;
 
@@ -414,6 +446,9 @@ GRANT EXECUTE ON FUNCTION public.consume_verification_challenge(TEXT, TEXT, TEXT
 
 REVOKE ALL ON FUNCTION public.reset_user_for_reregistration(TEXT, BIGINT) FROM PUBLIC, anon, authenticated;
 GRANT EXECUTE ON FUNCTION public.reset_user_for_reregistration(TEXT, BIGINT) TO service_role;
+
+REVOKE ALL ON FUNCTION public.cleanup_stale_incoming_friendships(TEXT, BIGINT) FROM PUBLIC, anon, authenticated;
+GRANT EXECUTE ON FUNCTION public.cleanup_stale_incoming_friendships(TEXT, BIGINT) TO service_role;
 
 REVOKE ALL ON FUNCTION public.delete_user_account(TEXT) FROM PUBLIC, anon, authenticated;
 GRANT EXECUTE ON FUNCTION public.delete_user_account(TEXT) TO service_role;

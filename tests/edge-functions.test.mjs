@@ -224,8 +224,29 @@ function createFakeDb() {
         for (const [k, r] of [...friendships.entries()]) if (r.owner === h || r.friend === h) friendships.delete(k);
         for (const [k, r] of [...challenges.entries()]) if (r.handle === h) challenges.delete(k);
         const u = users.get(h);
-        if (u) users.set(h, { ...u, verified_at: null, token_hash: null, registration_time_seconds: args.p_new_reg_time });
+        if (u) {
+          users.set(h, {
+            ...u,
+            verified_at: null,
+            token_hash: null,
+            registration_time_seconds: args.p_new_reg_time ?? u.registration_time_seconds,
+          });
+        }
         return { data: null, error: null };
+      }
+
+      if (name === "cleanup_stale_incoming_friendships") {
+        const h = args.p_handle;
+        const regMs = Number(args.p_reg_time_seconds) * 1000;
+        let removed = 0;
+        for (const [k, r] of [...friendships.entries()]) {
+          const createdMs = r.created_at ? Date.parse(r.created_at) : Date.now();
+          if (r.friend === h && createdMs < regMs) {
+            friendships.delete(k);
+            removed++;
+          }
+        }
+        return { data: removed, error: null };
       }
 
       if (name === "delete_user_account") {
@@ -613,4 +634,143 @@ test("real validation.ts: proxy-safe IP and streaming 64 KB body limit", async (
   });
   const hugeReq = new Request("https://x/", { method: "POST", body: hugeStream, duplex: "half" });
   assert.equal(await v.readJsonBody(hugeReq), null);
+});
+
+test("real verify-start: strangers from other IPs cannot lock a handle out (handle+IP limit, no 5-active cap)", async () => {
+  const db = createFakeDb();
+  const profiles = {
+    target: { handle: "target", organization: "", registrationTimeSeconds: 2000 },
+    other: { handle: "other", organization: "", registrationTimeSeconds: 2000 },
+  };
+  const startFn = loadEdgeFunction("supabase/functions/verify-start/index.ts", {
+    db,
+    mockFetch: makeCfFetch(profiles),
+  }).handler;
+
+  // 7 different strangers from distinct IPs start challenges for "target" -> ALL succeed!
+  for (let i = 1; i <= 7; i++) {
+    const res = await startFn(new Request("https://x/verify-start", {
+      method: "POST",
+      headers: { "cf-connecting-ip": `198.51.100.${i}`, "content-type": "application/json" },
+      body: JSON.stringify({ handle: "target" }),
+    }));
+    assert.equal(res.status, 200, `Stranger #${i} must not trigger global per-handle lockout`);
+  }
+
+  // Real user on their own IP can still start up to 5 challenges for "target", then 6th returns 429
+  for (let i = 1; i <= 5; i++) {
+    const res = await startFn(new Request("https://x/verify-start", {
+      method: "POST",
+      headers: { "cf-connecting-ip": "203.0.113.10", "content-type": "application/json" },
+      body: JSON.stringify({ handle: "target" }),
+    }));
+    assert.equal(res.status, 200);
+  }
+  const sixth = await startFn(new Request("https://x/verify-start", {
+    method: "POST",
+    headers: { "cf-connecting-ip": "203.0.113.10", "content-type": "application/json" },
+    body: JSON.stringify({ handle: "target" }),
+  }));
+  assert.equal(sixth.status, 429);
+
+  // Blocked IP hitting IP limit (10/10min) does not burn another IP's handle+IP quota
+  for (let i = 0; i < 5; i++) {
+    await startFn(new Request("https://x/verify-start", {
+      method: "POST",
+      headers: { "cf-connecting-ip": "203.0.113.10", "content-type": "application/json" },
+      body: JSON.stringify({ handle: "other" }),
+    }));
+  }
+  const otherIp = await startFn(new Request("https://x/verify-start", {
+    method: "POST",
+    headers: { "cf-connecting-ip": "203.0.113.99", "content-type": "application/json" },
+    body: JSON.stringify({ handle: "target" }),
+  }));
+  assert.equal(otherIp.status, 200);
+});
+
+test("real verify-finish & _shared/auth.ts: pre-reg friendship cleanup, non-null reg time preserved, stale session invalidated", async () => {
+  const db = createFakeDb();
+  const regSec = Math.floor(Date.UTC(2025, 0, 1) / 1000);
+  const profiles = {
+    reused: { handle: "reused", organization: "", registrationTimeSeconds: regSec },
+  };
+  let cfShouldFail = false;
+  const cfFetch = async (url) => {
+    if (cfShouldFail) throw new Error("CF down");
+    return makeCfFetch(profiles)(url);
+  };
+
+  const startFn = loadEdgeFunction("supabase/functions/verify-start/index.ts", { db, mockFetch: cfFetch }).handler;
+  const finishFn = loadEdgeFunction("supabase/functions/verify-finish/index.ts", { db, mockFetch: cfFetch }).handler;
+  const incomingFn = loadEdgeFunction("supabase/functions/my-incoming-friends/index.ts", { db, mockFetch: cfFetch }).handler;
+
+  // No earlier users row for "reused", but two incoming friendships exist:
+  db.state.friendships.set("old_fan->reused", {
+    owner: "old_fan",
+    friend: "reused",
+    created_at: new Date((regSec - 86400) * 1000).toISOString(),
+  });
+  db.state.friendships.set("new_fan->reused", {
+    owner: "new_fan",
+    friend: "reused",
+    created_at: new Date((regSec + 86400) * 1000).toISOString(),
+  });
+
+  // First verification deletes pre-registration friendship even with NO earlier user row
+  const s1 = await (await startFn(new Request("https://x/verify-start", {
+    method: "POST",
+    headers: { "cf-connecting-ip": "10.1.0.1", "content-type": "application/json" },
+    body: JSON.stringify({ handle: "reused" }),
+  }))).json();
+  profiles.reused.organization = s1.code;
+  const f1 = await finishFn(new Request("https://x/verify-finish", {
+    method: "POST",
+    headers: { "cf-connecting-ip": "10.1.0.1", "content-type": "application/json" },
+    body: JSON.stringify({ handle: "reused", code: s1.code, challengeSecret: s1.challengeSecret }),
+  }));
+  assert.equal(f1.status, 200);
+  const tok1 = (await f1.json()).token;
+  assert.equal(db.state.friendships.has("old_fan->reused"), false);
+  assert.equal(db.state.friendships.has("new_fan->reused"), true);
+  assert.equal(db.state.users.get("reused").registration_time_seconds, regSec);
+
+  // Re-verifying when CF omits registrationTimeSeconds MUST NOT overwrite stored reg time with null
+  delete profiles.reused.registrationTimeSeconds;
+  const s2 = await (await startFn(new Request("https://x/verify-start", {
+    method: "POST",
+    headers: { "cf-connecting-ip": "10.1.0.2", "content-type": "application/json" },
+    body: JSON.stringify({ handle: "reused" }),
+  }))).json();
+  profiles.reused.organization = s2.code;
+  const f2 = await finishFn(new Request("https://x/verify-finish", {
+    method: "POST",
+    headers: { "cf-connecting-ip": "10.1.0.2", "content-type": "application/json" },
+    body: JSON.stringify({ handle: "reused", code: s2.code, challengeSecret: s2.challengeSecret }),
+  }));
+  assert.equal(f2.status, 200);
+  assert.equal(db.state.users.get("reused").registration_time_seconds, regSec);
+
+  // Make reg_checked_at stale (>24h ago)
+  const u = db.state.users.get("reused");
+  u.reg_checked_at = new Date(Date.now() - 25 * 60 * 60 * 1000).toISOString();
+  db.state.users.set("reused", u);
+
+  // Transient CF outage during stale check MUST NOT invalidate the valid session
+  cfShouldFail = true;
+  const outageRes = await incomingFn(new Request("https://x/my-incoming-friends", {
+    headers: { Authorization: `Bearer ${tok1}` },
+  }));
+  assert.equal(outageRes.status, 200);
+  cfShouldFail = false;
+
+  // Once CF returns a NEW registrationTimeSeconds, old owner's session MUST return 401 and wipe data
+  profiles.reused.registrationTimeSeconds = regSec + 100000;
+  const reusedRes = await incomingFn(new Request("https://x/my-incoming-friends", {
+    headers: { Authorization: `Bearer ${tok1}` },
+  }));
+  assert.equal(reusedRes.status, 401);
+  assert.equal(db.state.sessions.size, 0);
+  assert.equal(db.state.friendships.has("new_fan->reused"), false);
+  assert.equal(db.state.users.get("reused").registration_time_seconds, regSec + 100000);
 });

@@ -2,15 +2,18 @@
  * POST /verify-start
  * Body: { handle: string }
  *
- * Security guarantees (v1.1.0):
- * - Checks IP rate limit FIRST so blocked IPs cannot burn a target handle's limit.
+ * Security guarantees (v1.2.0):
+ * - Checks IP rate limit FIRST (10 per 10 min) so blocked IPs cannot burn other quotas.
+ * - Checks handle+IP rate limit (5 per 10 min) instead of a global per-handle limit,
+ *   so strangers cannot lock a real user out of verifying their handle.
  * - Fails closed (503) if the rate limiter errors.
  * - Uses a global Codeforces API quota guard (cf-api:global).
  * - Rejects renamed/redirected stale handles.
  * - NEVER touches public.users or revokes/overwrites existing session tokens.
- * - Supports multiple concurrent challenges per handle (up to 5 active), bound
- *   to a CSPRNG `challengeSecret` returned ONLY to this browser — strangers who
- *   see the code on Codeforces cannot redeem it or overwrite this challenge.
+ * - Allows concurrent challenges bound to a CSPRNG `challengeSecret` returned
+ *   ONLY to this browser — strangers who see the code on Codeforces cannot
+ *   redeem it or overwrite this challenge. No per-handle active challenge cap
+ *   is enforced, so strangers cannot block a real user from starting verification.
  */
 import {
   handlePreflight,
@@ -34,7 +37,6 @@ import {
 } from "../_shared/validation.ts";
 
 const CHALLENGE_TTL_MS = 10 * 60 * 1000; // 10 minutes
-const MAX_ACTIVE_CHALLENGES_PER_HANDLE = 5;
 
 Deno.serve(async (req: Request) => {
   const preflight = handlePreflight(req);
@@ -66,9 +68,9 @@ Deno.serve(async (req: Request) => {
     return rateLimitFailureResponse(ipLimit);
   }
 
-  const handleLimit = await checkRateLimitStatus(db, `verify-start:handle:${handle}`, 5, 600);
-  if (handleLimit !== "ok") {
-    return rateLimitFailureResponse(handleLimit);
+  const handleIpLimit = await checkRateLimitStatus(db, `verify-start:ip-handle:${ip}:${handle}`, 5, 600);
+  if (handleIpLimit !== "ok") {
+    return rateLimitFailureResponse(handleIpLimit);
   }
 
   await maybeCleanupExpiredState(db);
@@ -97,24 +99,6 @@ Deno.serve(async (req: Request) => {
     .delete()
     .eq("handle", handle)
     .lte("expires_at", new Date().toISOString());
-
-  const { count: activeCount, error: countError } = await db
-    .from("verification_challenges")
-    .select("id", { count: "exact", head: true })
-    .eq("handle", handle)
-    .gt("expires_at", new Date().toISOString());
-
-  if (countError) {
-    console.error("verify-start count error:", countError.message);
-    return errorResponse("Could not create verification challenge.", 500);
-  }
-
-  if (typeof activeCount === "number" && activeCount >= MAX_ACTIVE_CHALLENGES_PER_HANDLE) {
-    return errorResponse(
-      "Too many pending verification challenges for this handle. Wait a few minutes and try again.",
-      429
-    );
-  }
 
   const code = generateVerificationCode();
   const challengeSecret = generateChallengeSecret();

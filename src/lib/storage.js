@@ -19,6 +19,9 @@
     FRIENDS_CACHE: "cfg_friends_cache",
     INCOMING_CACHE: "cfg_incoming_cache",
     SYNC_META: "cfg_sync_meta",
+    THEME_MODE: "cfg_theme_mode",
+    DETECTED_PAGE_THEME: "cfg_detected_page_theme",
+    RANK_CACHE: "cfg_rank_cache",
   };
 
   function getStore() {
@@ -224,6 +227,63 @@
     });
   }
 
+  async function getThemeMode() {
+    const data = await getStore().get([KEYS.THEME_MODE]);
+    return globalThis.CFG_UTILS.normalizeThemeMode(data[KEYS.THEME_MODE]);
+  }
+
+  async function setThemeMode(mode) {
+    const normalized = globalThis.CFG_UTILS.normalizeThemeMode(mode);
+    await getStore().set({ [KEYS.THEME_MODE]: normalized });
+    return normalized;
+  }
+
+  async function getDetectedPageTheme() {
+    const data = await getStore().get([KEYS.DETECTED_PAGE_THEME]);
+    const val = data[KEYS.DETECTED_PAGE_THEME];
+    return val === "light" || val === "dark" ? val : null;
+  }
+
+  async function setDetectedPageTheme(theme) {
+    if (theme !== "light" && theme !== "dark") return;
+    const prev = await getDetectedPageTheme();
+    if (prev === theme) return;
+    await getStore().set({ [KEYS.DETECTED_PAGE_THEME]: theme });
+  }
+
+  async function getRankCache() {
+    const data = await getStore().get([KEYS.RANK_CACHE]);
+    const raw = data[KEYS.RANK_CACHE];
+    return raw && typeof raw === "object" && !Array.isArray(raw) ? raw : {};
+  }
+
+  async function mergeRankCache(entries) {
+    if (!entries || typeof entries !== "object") return {};
+    const now = Date.now();
+    const ttl = globalThis.CFG_UTILS.RANK_CACHE_TTL_MS || 24 * 60 * 60 * 1000;
+    const existing = await getRankCache();
+    const merged = {};
+
+    // Prune stale entries older than 24h while keeping fresh ones.
+    for (const [k, v] of Object.entries(existing)) {
+      if (v && Number.isFinite(v.fetchedAt) && now - v.fetchedAt < ttl) {
+        merged[k] = v;
+      }
+    }
+
+    for (const [rawHandle, rankVal] of Object.entries(entries)) {
+      const h = norm(rawHandle);
+      if (!globalThis.CFG_UTILS.isValidHandle(h)) continue;
+      merged[h] = {
+        rank: typeof rankVal === "string" && rankVal.trim() ? rankVal.trim().toLowerCase() : null,
+        fetchedAt: now,
+      };
+    }
+
+    await getStore().set({ [KEYS.RANK_CACHE]: merged });
+    return merged;
+  }
+
   globalThis.CFG_STORAGE = {
     KEYS,
     getLocalFriends,
@@ -243,5 +303,11 @@
     setFriendsCache,
     getIncomingCache,
     setIncomingCache,
+    getThemeMode,
+    setThemeMode,
+    getDetectedPageTheme,
+    setDetectedPageTheme,
+    getRankCache,
+    mergeRankCache,
   };
 })();

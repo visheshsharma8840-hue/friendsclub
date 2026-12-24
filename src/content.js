@@ -17,6 +17,7 @@
 
   const browserApi = globalThis.CFG_BROWSER;
   const utils = globalThis.CFG_UTILS;
+  const storage = globalThis.CFG_STORAGE;
 
   const SEE_WHO_BTN_ID = "cfg-see-who-btn";
   const PANEL_ROOT_ID = "cfg-incoming-panel-root";
@@ -32,8 +33,227 @@
   let initialized = false;
   let pendingEmptySyncConfirm = false;
 
+  // Theme state
+  let themeMode = "auto";
+  let lastDetectedPageTheme = null;
+  let currentEffectiveTheme = "light";
+  let themeObserver = null;
+  let themeCheckTimer = null;
+
+  // Rank cache state (read from storage, fetched in batches with >= 2s spacing)
+  let rankCache = {};
+  const rankAttemptedHandles = new Set();
+  const pendingRankHandles = new Set();
+  let rankFetchInFlight = false;
+  let lastRankFetchAt = 0;
+  let lastIncomingHandles = [];
+
+  // /friends banner state so it stays in sync with session/consent changes
+  let bannerShownMode = null;
+  let bannerSyncing = false;
+  let bannerConsentMainEl = null;
+  let bannerConsentSubEl = null;
+  let bannerStatusEl = null;
+  let bannerSyncBtn = null;
+
   // Dynamic context checked inside native star click handlers (never stale closure!).
   let activeStarContext = null;
+
+  function applyThemeToInjectedRoots(theme) {
+    currentEffectiveTheme = theme === "dark" ? "dark" : "light";
+    for (const id of [SEE_WHO_BTN_ID, PANEL_ROOT_ID, SYNC_BANNER_ID, TOAST_ROOT_ID]) {
+      const el = document.getElementById(id);
+      if (el && el.getAttribute("data-cfg-theme") !== currentEffectiveTheme) {
+        el.setAttribute("data-cfg-theme", currentEffectiveTheme);
+      }
+    }
+  }
+
+  function detectAndApplyTheme() {
+    const detected = utils.detectPageTheme(document, window);
+    if (detected !== lastDetectedPageTheme) {
+      lastDetectedPageTheme = detected;
+      if (storage && typeof storage.setDetectedPageTheme === "function") {
+        storage.setDetectedPageTheme(detected).catch(() => {});
+      }
+    }
+    const effective = utils.resolveEffectiveTheme(themeMode, detected, false);
+    applyThemeToInjectedRoots(effective);
+  }
+
+  function scheduleThemeCheck() {
+    if (themeCheckTimer) clearTimeout(themeCheckTimer);
+    themeCheckTimer = setTimeout(() => {
+      themeCheckTimer = null;
+      detectAndApplyTheme();
+    }, 150);
+  }
+
+  function isOwnElement(node) {
+    if (!node || typeof node !== "object") return false;
+    const id = node.id;
+    if (
+      id === SEE_WHO_BTN_ID ||
+      id === PANEL_ROOT_ID ||
+      id === SYNC_BANNER_ID ||
+      id === TOAST_ROOT_ID
+    ) {
+      return true;
+    }
+    if (typeof node.closest === "function") {
+      return Boolean(
+        node.closest(`#${SEE_WHO_BTN_ID}, #${PANEL_ROOT_ID}, #${SYNC_BANNER_ID}, #${TOAST_ROOT_ID}`)
+      );
+    }
+    return false;
+  }
+
+  function startThemeObserver() {
+    if (themeObserver || typeof MutationObserver !== "function") return;
+    themeObserver = new MutationObserver((mutations) => {
+      let relevant = false;
+      for (const m of mutations) {
+        if (m.attributeName === "data-cfg-theme") continue;
+        if (isOwnElement(m.target)) continue;
+        if (m.type === "attributes") {
+          relevant = true;
+          break;
+        }
+        if (m.type === "childList") {
+          const nodes = [...(m.addedNodes || []), ...(m.removedNodes || [])];
+          for (const n of nodes) {
+            const tag = (n.tagName || "").toUpperCase();
+            if (tag === "STYLE" || tag === "LINK") {
+              relevant = true;
+              break;
+            }
+          }
+          if (relevant) break;
+        }
+      }
+      if (relevant) scheduleThemeCheck();
+    });
+
+    const attrOpts = {
+      attributes: true,
+      attributeFilter: ["style", "class", "data-darkreader-scheme", "data-darkreader-mode", "data-theme"],
+    };
+    if (document.documentElement) {
+      themeObserver.observe(document.documentElement, attrOpts);
+    }
+    if (document.body) {
+      themeObserver.observe(document.body, attrOpts);
+    }
+    if (document.head) {
+      themeObserver.observe(document.head, { childList: true });
+    }
+  }
+
+  async function initTheme() {
+    if (storage && typeof storage.getThemeMode === "function") {
+      try {
+        themeMode = await storage.getThemeMode();
+      } catch {
+        themeMode = "auto";
+      }
+    }
+    detectAndApplyTheme();
+    startThemeObserver();
+  }
+
+  function getCachedRank(handle) {
+    const h = utils.normalizeHandle(handle);
+    const entry = rankCache[h];
+    if (!entry || !Number.isFinite(entry.fetchedAt)) return null;
+    if (Date.now() - entry.fetchedAt >= utils.RANK_CACHE_TTL_MS) return null;
+    return typeof entry.rank === "string" ? entry.rank : null;
+  }
+
+  function refreshVisibleIncomingRanks() {
+    const panel = document.getElementById(PANEL_ROOT_ID);
+    if (!panel || lastIncomingHandles.length === 0) return;
+    const slots = panel.querySelectorAll("[data-cfg-rank-handle]");
+    for (const slot of slots) {
+      const handle = slot.getAttribute("data-cfg-rank-handle");
+      if (!handle) continue;
+      slot.replaceChildren(utils.createRankHandleNode(handle, getCachedRank(handle)));
+    }
+  }
+
+  async function ensureRanksLoaded(handles) {
+    if (!Array.isArray(handles) || handles.length === 0) return;
+
+    for (const raw of handles) {
+      const h = utils.normalizeHandle(raw);
+      if (utils.isValidHandle(h) && !rankAttemptedHandles.has(h)) {
+        pendingRankHandles.add(h);
+      }
+    }
+
+    if (rankFetchInFlight) return;
+
+    rankFetchInFlight = true;
+    try {
+      while (pendingRankHandles.size > 0) {
+        if (storage && typeof storage.getRankCache === "function") {
+          try {
+            rankCache = await storage.getRankCache();
+          } catch {
+            // Keep existing in-memory cache
+          }
+        }
+
+        const now = Date.now();
+        const ttl = utils.RANK_CACHE_TTL_MS;
+        const batchCandidates = [...pendingRankHandles];
+        pendingRankHandles.clear();
+
+        const uniqueNeeded = [];
+        for (const h of batchCandidates) {
+          if (rankAttemptedHandles.has(h)) continue;
+          const entry = rankCache[h];
+          if (entry && Number.isFinite(entry.fetchedAt) && now - entry.fetchedAt < ttl) {
+            continue;
+          }
+          uniqueNeeded.push(h);
+        }
+
+        if (uniqueNeeded.length === 0) continue;
+
+        const result = await utils.fetchRanksBatched(uniqueNeeded, {
+          lastRequestAt: lastRankFetchAt,
+          delayMs: utils.RANK_FETCH_DELAY_MS,
+          batchSize: utils.RANK_BATCH_SIZE,
+          onBatch: async (partial) => {
+            const ts = Date.now();
+            for (const [h, r] of Object.entries(partial)) {
+              rankCache[h] = { rank: r, fetchedAt: ts };
+            }
+            refreshVisibleIncomingRanks();
+            if (storage && typeof storage.mergeRankCache === "function") {
+              try {
+                await storage.mergeRankCache(partial);
+              } catch {
+                // Non-fatal
+              }
+            }
+          },
+        });
+        lastRankFetchAt = result.lastRequestAt || Date.now();
+        for (const h of result.attempted) {
+          rankAttemptedHandles.add(h);
+        }
+        // On failure, stop retrying these handles in this page session.
+        if (result.failed) {
+          for (const h of uniqueNeeded) {
+            rankAttemptedHandles.add(h);
+          }
+        }
+      }
+    } finally {
+      rankFetchInFlight = false;
+    }
+  }
 
   function showToast(message, variant = "info") {
     let container = document.getElementById(TOAST_ROOT_ID);
@@ -41,9 +261,15 @@
       container = utils.createEl("div", {
         id: TOAST_ROOT_ID,
         className: "cfg-toast-container",
-        attrs: { role: "status", "aria-live": "polite" },
+        attrs: {
+          role: "status",
+          "aria-live": "polite",
+          "data-cfg-theme": currentEffectiveTheme,
+        },
       });
       document.body.appendChild(container);
+    } else {
+      container.setAttribute("data-cfg-theme", currentEffectiveTheme);
     }
 
     const toastClass =
@@ -73,6 +299,7 @@
 
   function removeProfileUi() {
     incomingRequestSeq += 1; // Cancel any in-flight render
+    lastIncomingHandles = [];
     removeElementById(SEE_WHO_BTN_ID);
     removeElementById(PANEL_ROOT_ID);
     panelOpen = false;
@@ -90,12 +317,18 @@
 
   function ensureIncomingPanelRoot(friendOfItem) {
     let root = document.getElementById(PANEL_ROOT_ID);
-    if (root) return root;
+    if (root) {
+      root.setAttribute("data-cfg-theme", currentEffectiveTheme);
+      return root;
+    }
 
     root = utils.createEl("section", {
       id: PANEL_ROOT_ID,
       className: "cfg-panel",
-      attrs: { "aria-label": "People who added you" },
+      attrs: {
+        "aria-label": "People who added you",
+        "data-cfg-theme": currentEffectiveTheme,
+      },
     });
 
     if (friendOfItem && friendOfItem.element && friendOfItem.element.parentElement) {
@@ -125,41 +358,17 @@
     const btn = document.getElementById(SEE_WHO_BTN_ID);
     if (!btn) return;
     btn.setAttribute("aria-expanded", panelOpen ? "true" : "false");
+    btn.setAttribute("data-cfg-theme", currentEffectiveTheme);
     btn.textContent = panelOpen ? "Hide" : "See who";
   }
 
   function renderPanelHeader(titleText, options = {}) {
-    const titleChildren = [
-      utils.createEl("h3", { className: "cfg-panel-title", text: titleText }),
-    ];
-
-    if (typeof options.count === "number") {
-      titleChildren.push(
-        utils.createEl("span", {
-          className: "cfg-count-badge",
-          text: String(options.count),
-          attrs: { title: `${options.count} user(s) added you` },
-        })
-      );
-    }
-
-    if (options.privatePill !== false) {
-      titleChildren.push(
-        utils.createEl("span", { className: "cfg-private-pill", text: "Only visible to you" })
-      );
-    }
-
     const actionChildren = [];
-    if (options.metaText) {
-      actionChildren.push(
-        utils.createEl("span", { className: "cfg-meta-time", text: options.metaText })
-      );
-    }
     if (typeof options.onRefresh === "function") {
       actionChildren.push(
         utils.createEl("button", {
           className: "cfg-btn cfg-btn-ghost",
-          attrs: { type: "button", "aria-label": "Refresh incoming friends list" },
+          attrs: { type: "button", "aria-label": "Refresh list" },
           text: "Refresh",
           on: { click: options.onRefresh },
         })
@@ -167,7 +376,9 @@
     }
 
     return utils.createEl("div", { className: "cfg-panel-header" }, [
-      utils.createEl("div", { className: "cfg-panel-title-wrap" }, titleChildren),
+      utils.createEl("div", { className: "cfg-panel-title-wrap" }, [
+        utils.createEl("h3", { className: "cfg-panel-title", text: titleText }),
+      ]),
       actionChildren.length > 0
         ? utils.createEl("div", { className: "cfg-panel-actions" }, actionChildren)
         : null,
@@ -178,10 +389,7 @@
     root.replaceChildren(
       renderPanelHeader("People who added you"),
       utils.createEl("div", { className: "cfg-panel-body" }, [
-        utils.createEl("div", { className: "cfg-loading-row" }, [
-          utils.createEl("span", { className: "cfg-spinner" }),
-          utils.createEl("span", { text: "Loading incoming friends..." }),
-        ]),
+        utils.createEl("div", { className: "cfg-loading-row", text: "Loading..." }),
       ])
     );
   }
@@ -211,11 +419,11 @@
 
     let guideText;
     if (!cloudConfigured) {
-      guideText = "Configure Supabase in src/lib/config.js, then open the extension popup to verify your Codeforces account.";
+      guideText = "Verification is unavailable right now.";
     } else if (verifiedHandle && currentProfileHandle && verifiedHandle !== currentProfileHandle) {
-      guideText = `You are currently verified as ${verifiedHandle}. Log out in the Friend'sClub popup and verify ${currentProfileHandle} to view who added this profile.`;
+      guideText = `Verified as ${verifiedHandle}. Log out in the popup to verify ${currentProfileHandle}.`;
     } else {
-      guideText = "Click the Friend'sClub icon in your browser toolbar and verify your handle to view who added you.";
+      guideText = "Open the Friend'sClub popup and verify your handle.";
     }
 
     const guideMsg = utils.createEl("div", {
@@ -232,7 +440,7 @@
       on: {
         click: () => {
           guideMsg.textContent = guideText;
-          showToast("Open the Friend'sClub popup in your toolbar to verify.", "info");
+          showToast(guideText, "info");
         },
       },
     });
@@ -248,10 +456,49 @@
     );
   }
 
+  function buildInviteBox() {
+    const storeUrl = typeof utils.STORE_URL === "string" ? utils.STORE_URL.trim() : "";
+    const children = [
+      utils.createEl("p", {
+        className: "cfg-invite-text",
+        text: "Recruit some members for the club by sharing Friend'sClub with your gang.",
+      }),
+    ];
+
+    if (storeUrl) {
+      const copyBtn = utils.createEl("button", {
+        className: "cfg-btn cfg-btn-ghost",
+        attrs: { type: "button" },
+        text: "Copy invite link",
+        on: {
+          click: async () => {
+            try {
+              await navigator.clipboard.writeText(storeUrl);
+              copyBtn.textContent = "Copied!";
+              setTimeout(() => {
+                copyBtn.textContent = "Copy invite link";
+              }, 1500);
+            } catch {
+              showToast(`Invite link: ${storeUrl}`, "info");
+            }
+          },
+        },
+      });
+      children.push(copyBtn);
+      children.push(
+        utils.createEl("p", {
+          className: "cfg-invite-sub",
+          text: "Go on, and recruit some members for club",
+        })
+      );
+    }
+
+    return utils.createEl("div", { className: "cfg-invite-box" }, children);
+  }
+
   function renderIncomingResult(root, data, onRefresh) {
     const handles = Array.isArray(data.incoming) ? data.incoming : [];
-    const relTime = data.fetchedAt ? utils.formatRelativeTime(data.fetchedAt) : "";
-    const metaText = relTime ? `${data.fromCache ? "Cached" : "Updated"} ${relTime}` : "";
+    lastIncomingHandles = handles;
 
     const body = utils.createEl("div", { className: "cfg-panel-body" });
 
@@ -261,7 +508,7 @@
           utils.createEl("span", { className: "cfg-summary-highlight", text: String(handles.length) }),
           " of ",
           utils.createEl("span", { className: "cfg-summary-highlight", text: String(currentFriendOfCount) }),
-          " identified through this extension",
+          " identified",
         ])
       );
     }
@@ -270,7 +517,7 @@
       body.appendChild(
         utils.createEl("div", {
           className: "cfg-warning-banner",
-          text: `Showing cached results (${data.warning})`,
+          text: `Could not refresh right now (${data.warning})`,
         })
       );
     }
@@ -278,16 +525,17 @@
     if (handles.length === 0) {
       body.appendChild(
         utils.createEl("div", { className: "cfg-state-box" }, [
-          utils.createEl("div", { text: "Nobody has added you through this extension yet." }),
-          utils.createEl("div", {
-            className: "cfg-meta-time",
-            text: "When verified users sync their Codeforces friends list and include your handle, they will appear privately here.",
-          }),
+          utils.createEl("div", { text: "Nobody here yet." }),
         ])
       );
     } else {
       const list = utils.createEl("ol", { className: "cfg-incoming-list" });
       handles.forEach((handle, index) => {
+        const handleSlot = utils.createEl(
+          "span",
+          { attrs: { "data-cfg-rank-handle": handle } },
+          [utils.createRankHandleNode(handle, getCachedRank(handle))]
+        );
         const link = utils.createEl(
           "a",
           {
@@ -299,7 +547,7 @@
           },
           [
             utils.createEl("span", { className: "cfg-handle-chip-index", text: `${index + 1}.` }),
-            handle,
+            handleSlot,
           ]
         );
         list.appendChild(utils.createEl("li", { className: "cfg-incoming-item" }, [link]));
@@ -307,20 +555,30 @@
       body.appendChild(list);
     }
 
+    body.appendChild(buildInviteBox());
+
     root.replaceChildren(
-      renderPanelHeader("People who added you", {
-        count: handles.length,
-        metaText,
-        onRefresh,
-      }),
+      renderPanelHeader("People who added you", { onRefresh }),
       body
     );
+
+    if (handles.length > 0) {
+      ensureRanksLoaded(handles).catch(() => {});
+    }
   }
 
   async function loadIncomingPanel(friendOfItem, force = false) {
     const reqId = ++incomingRequestSeq;
     const root = ensureIncomingPanelRoot(friendOfItem);
     if (!root) return;
+
+    if (storage && typeof storage.getRankCache === "function") {
+      try {
+        rankCache = await storage.getRankCache();
+      } catch {
+        // Non-fatal
+      }
+    }
 
     renderIncomingLoading(root);
 
@@ -343,7 +601,7 @@
         }
         renderIncomingError(
           currentRoot,
-          (result && result.error) || "Failed to load incoming friends.",
+          (result && result.error) || "Could not load list.",
           () => loadIncomingPanel(friendOfItem, true)
         );
         return;
@@ -356,7 +614,7 @@
       if (!currentRoot) return;
       renderIncomingError(
         currentRoot,
-        err.message || "Network error loading incoming friends.",
+        err.message || "Network error. Please retry.",
         () => loadIncomingPanel(friendOfItem, true)
       );
     }
@@ -379,6 +637,7 @@
           type: "button",
           "aria-expanded": panelOpen ? "true" : "false",
           "aria-controls": PANEL_ROOT_ID,
+          "data-cfg-theme": currentEffectiveTheme,
         },
         text: panelOpen ? "Hide" : "See who",
       });
@@ -391,6 +650,7 @@
 
       if (!panelOpen) {
         incomingRequestSeq += 1;
+        lastIncomingHandles = [];
         removeElementById(PANEL_ROOT_ID);
         return;
       }
@@ -410,8 +670,8 @@
 
   /**
    * Optional enhancement: mirrors trusted clicks on Codeforces' native star
-   * icon ONLY when the user is verified, has explicitly consented via a Cloud
-   * Mode /friends sync, AND is logged into the matching Codeforces account.
+   * icon ONLY when the user is verified, has explicitly consented via a synced
+   * /friends upload, AND is logged into the matching Codeforces account.
    */
   function syncNativeStarContext(state, headerHandle) {
     if (
@@ -455,19 +715,37 @@
         const targetHandle = activeStarContext.profileHandle;
 
         browserApi.runtime
-          .sendMessage({ type: messageType, handle: targetHandle })
+          .sendMessage({
+            type: messageType,
+            handle: targetHandle,
+            source: "star",
+            cfHeaderHandle: liveHeader,
+          })
           .then((res) => {
             if (res && res.ok) {
               showToast(
                 messageType === "ADD_FRIEND"
-                  ? `Synced ${targetHandle} to Friend'sClub.`
-                  : `Removed ${targetHandle} from Friend'sClub.`,
+                  ? `Added ${targetHandle}.`
+                  : `Removed ${targetHandle}.`,
                 "success"
+              );
+            } else {
+              showToast(
+                (res && res.error) ||
+                  (messageType === "ADD_FRIEND"
+                    ? `Could not add ${targetHandle}.`
+                    : `Could not remove ${targetHandle}.`),
+                "error"
               );
             }
           })
           .catch(() => {
-            // Silent fail: user can always re-sync from /friends.
+            showToast(
+              messageType === "ADD_FRIEND"
+                ? `Could not add ${targetHandle}.`
+                : `Could not remove ${targetHandle}.`,
+              "error"
+            );
           })
           .finally(() => {
             setTimeout(() => {
@@ -531,6 +809,18 @@
 
   async function collectAllFriendHandles(onProgress) {
     const headerHandle = utils.extractLoggedInHandle(document);
+    if (!headerHandle || !utils.hasFriendsTable(document)) {
+      return {
+        handles: [],
+        headerHandle,
+        totalPagesRead: 0,
+        failedPageCount: 0,
+        invalidPageCount: 1,
+        invalidCurrentPage: true,
+        incompletePagination: false,
+      };
+    }
+
     const collected = new Set(
       utils.extractFriendHandlesFromDocument(document, { excludeHandle: headerHandle })
     );
@@ -542,12 +832,15 @@
         headerHandle,
         totalPagesRead: 1,
         failedPageCount: 0,
+        invalidPageCount: 0,
+        invalidCurrentPage: false,
         incompletePagination: true,
       };
     }
 
     const otherPages = pagination.urls;
     const failedPages = [];
+    const invalidPages = [];
 
     for (let i = 0; i < otherPages.length; i++) {
       if (typeof onProgress === "function") {
@@ -562,7 +855,16 @@
         }
         const html = await res.text();
         const parsed = new DOMParser().parseFromString(html, "text/html");
+        const pageHeader = utils.extractLoggedInHandle(parsed);
+        if (!pageHeader || pageHeader !== headerHandle || !utils.hasFriendsTable(parsed)) {
+          invalidPages.push(otherPages[i]);
+          continue;
+        }
         const pageHandles = utils.extractFriendHandlesFromDocument(parsed, { excludeHandle: headerHandle });
+        if (pageHandles.length === 0) {
+          invalidPages.push(otherPages[i]);
+          continue;
+        }
         for (const h of pageHandles) collected.add(h);
       } catch {
         failedPages.push(otherPages[i]);
@@ -572,14 +874,60 @@
     return {
       handles: [...collected].sort(),
       headerHandle,
-      totalPagesRead: otherPages.length + 1 - failedPages.length,
+      totalPagesRead: otherPages.length + 1 - failedPages.length - invalidPages.length,
       failedPageCount: failedPages.length,
+      invalidPageCount: invalidPages.length,
+      invalidCurrentPage: false,
       incompletePagination: false,
     };
   }
 
+  function applyFriendsBannerState(state, options = {}) {
+    const isCloud = Boolean(state && state.mode === "cloud" && state.session);
+    bannerShownMode = isCloud ? "cloud" : "local";
+
+    if (bannerConsentMainEl) {
+      bannerConsentMainEl.textContent = isCloud
+        ? utils.SYNC_CONSENT_MAIN
+        : utils.LOCAL_SYNC_NOTICE_TEXT;
+    }
+
+    if (bannerConsentSubEl) {
+      const subText = isCloud ? utils.SYNC_CONSENT_SUB : "";
+      bannerConsentSubEl.textContent = subText;
+      bannerConsentSubEl.style.display = subText ? "" : "none";
+    }
+
+    if (!options.preserveStatus && bannerStatusEl) {
+      bannerStatusEl.className = "cfg-sync-status cfg-sync-status-info";
+      if (state && state.syncMeta && state.syncMeta.lastSyncedAt) {
+        const rel = utils.formatRelativeTime(Date.parse(state.syncMeta.lastSyncedAt));
+        bannerStatusEl.textContent = isCloud
+          ? `Last synced ${state.syncMeta.lastSyncedCount} friend(s) ${rel}.`
+          : `Saved on this device: ${state.syncMeta.lastSyncedCount} friend(s) ${rel}.`;
+      } else {
+        bannerStatusEl.textContent = "";
+      }
+    }
+  }
+
+  async function refreshFriendsBanner() {
+    if (bannerSyncing || !document.getElementById(SYNC_BANNER_ID)) return;
+    let state = null;
+    try {
+      state = await browserApi.runtime.sendMessage({ type: "GET_STATE" });
+    } catch {
+      return;
+    }
+    if (!state || !state.ok || bannerSyncing) return;
+    applyFriendsBannerState(state, { preserveStatus: pendingEmptySyncConfirm });
+  }
+
   async function initFriendsPage() {
-    if (document.getElementById(SYNC_BANNER_ID)) return;
+    if (document.getElementById(SYNC_BANNER_ID)) {
+      await refreshFriendsBanner();
+      return;
+    }
 
     const anchor =
       document.querySelector("#pageContent .datatable") ||
@@ -594,87 +942,130 @@
       state = null;
     }
 
-    const isCloud = Boolean(state && state.mode === "cloud");
-    const modeLabel = isCloud
-      ? `Cloud Mode (${state.session ? state.session.handle : "verified"})`
-      : "Local Mode";
-
-    const consentCopy = isCloud ? utils.SYNC_CONSENT_TEXT : utils.LOCAL_SYNC_NOTICE_TEXT;
-
-    const statusLine = utils.createEl("p", {
+    bannerConsentMainEl = utils.createEl("p", {
+      className: "cfg-sync-consent",
+      text: "",
+    });
+    bannerConsentSubEl = utils.createEl("p", {
+      className: "cfg-sync-sub",
+      text: "",
+    });
+    bannerStatusEl = utils.createEl("p", {
       className: "cfg-sync-status cfg-sync-status-info",
       text: "",
     });
-
-    if (state && state.syncMeta && state.syncMeta.lastSyncedAt) {
-      const rel = utils.formatRelativeTime(Date.parse(state.syncMeta.lastSyncedAt));
-      statusLine.textContent = `Last synced ${state.syncMeta.lastSyncedCount} friend(s) ${rel}.`;
-    }
-
-    const syncBtn = utils.createEl("button", {
+    bannerSyncBtn = utils.createEl("button", {
       className: "cfg-btn cfg-btn-primary",
       attrs: { type: "button" },
       text: "Sync Friends Now",
     });
 
-    let syncing = false;
-    syncBtn.addEventListener("click", async () => {
-      if (syncing) return;
-      syncing = true;
-      syncBtn.disabled = true;
-      syncBtn.textContent = "Syncing...";
-      statusLine.className = "cfg-sync-status cfg-sync-status-info";
-      statusLine.textContent = "Reading friends from this page...";
+    applyFriendsBannerState(state);
+
+    bannerSyncBtn.addEventListener("click", async () => {
+      if (bannerSyncing) return;
+      bannerSyncing = true;
+      bannerSyncBtn.disabled = true;
+      bannerSyncBtn.textContent = "Syncing...";
+      bannerStatusEl.className = "cfg-sync-status cfg-sync-status-info";
+      bannerStatusEl.textContent = "Checking account...";
+      let modeChangedNeedsReclick = false;
 
       try {
-        // Re-read fresh state right before syncing to avoid stale account mismatch.
+        // Re-read fresh state right before syncing to avoid stale notice or account mismatch.
         const freshState = await browserApi.runtime.sendMessage({ type: "GET_STATE" });
-        const freshCloud = Boolean(freshState && freshState.mode === "cloud" && freshState.session);
-        const headerHandle = utils.extractLoggedInHandle(document);
+        if (!freshState || !freshState.ok) {
+          throw new Error("Could not check your account right now. Please retry.");
+        }
 
-        if (freshCloud && (!headerHandle || headerHandle !== freshState.session.handle)) {
+        const freshCloud = Boolean(freshState.mode === "cloud" && freshState.session);
+        const freshMode = freshCloud ? "cloud" : "local";
+
+        if (freshMode !== bannerShownMode) {
+          modeChangedNeedsReclick = true;
+          pendingEmptySyncConfirm = false;
+          applyFriendsBannerState(freshState, { preserveStatus: true });
+          bannerStatusEl.className = "cfg-sync-status cfg-sync-status-warning";
+          bannerStatusEl.textContent = freshCloud
+            ? "Account changed. Review the upload notice above and click Sync Friends Now again."
+            : "Account changed. Friends will be saved on this device only. Click Sync Friends Now again.";
+          bannerSyncBtn.textContent = "Sync Friends Now";
+          return;
+        }
+
+        const headerHandle = utils.extractLoggedInHandle(document);
+        if (!headerHandle) {
+          throw new Error("Could not confirm your Codeforces login. Please log in and retry.");
+        }
+
+        if (freshCloud && headerHandle !== freshState.session.handle) {
           throw new Error(
-            headerHandle
-              ? `Account mismatch: logged into Codeforces as "${headerHandle}", but verified in Friend'sClub as "${freshState.session.handle}".`
-              : `Please log in to Codeforces as "${freshState.session.handle}" before syncing.`
+            `Logged into Codeforces as "${headerHandle}", but verified as "${freshState.session.handle}".`
           );
         }
 
+        bannerStatusEl.textContent = "Reading friends from this page...";
         const collected = await collectAllFriendHandles((msg) => {
-          statusLine.textContent = msg;
+          bannerStatusEl.textContent = msg;
         });
+
+        if (collected.invalidCurrentPage) {
+          throw new Error(
+            "Sync cancelled: this page does not look like a logged-in Codeforces friends table. Nothing was changed."
+          );
+        }
 
         if (collected.incompletePagination) {
           throw new Error(
-            "Sync cancelled: this friends list has too many pages (or truncated pagination '...'). Existing synced friends were left unchanged."
+            "Sync cancelled: too many pages (or truncated pagination '...'). Your list was left unchanged."
+          );
+        }
+
+        if (collected.invalidPageCount > 0) {
+          throw new Error(
+            `Sync cancelled: ${collected.invalidPageCount} page(s) returned an unexpected login, challenge, or empty page. Nothing was changed.`
           );
         }
 
         if (collected.failedPageCount > 0) {
           throw new Error(
-            `Sync cancelled: ${collected.failedPageCount} paginated page(s) could not be fetched. Your existing synced list was left unchanged — please retry.`
+            `Sync cancelled: ${collected.failedPageCount} page(s) could not be read. Please retry.`
           );
         }
 
         if (collected.handles.length > utils.MAX_SYNC_HANDLES) {
           throw new Error(
-            `Found ${collected.handles.length} handles, which exceeds the ${utils.MAX_SYNC_HANDLES}-handle sync limit.`
+            `Found ${collected.handles.length} handles (limit is ${utils.MAX_SYNC_HANDLES}).`
           );
         }
 
-        const existingCount = freshState && Array.isArray(freshState.friends) ? freshState.friends.length : 0;
-        if (collected.handles.length === 0 && existingCount > 0 && !pendingEmptySyncConfirm) {
-          pendingEmptySyncConfirm = true;
-          statusLine.className = "cfg-sync-status cfg-sync-status-warning";
-          statusLine.textContent = `No friends were found on this page, but you currently have ${existingCount} synced friend(s). Click again to confirm clearing your list.`;
-          syncBtn.textContent = "Confirm Clear (0)";
-          return;
+        if (collected.handles.length === 0) {
+          if (
+            freshState.sessionExpired ||
+            freshState.friendsWarning ||
+            !Array.isArray(freshState.friends)
+          ) {
+            throw new Error(
+              freshState.sessionExpired
+                ? "Sync cancelled: your session expired. Verify again before syncing an empty list."
+                : "Sync cancelled: could not confirm your existing friend list right now. Refusing to overwrite with an empty list."
+            );
+          }
+
+          const existingCount = freshState.friends.length;
+          if (existingCount > 0 && !pendingEmptySyncConfirm) {
+            pendingEmptySyncConfirm = true;
+            bannerStatusEl.className = "cfg-sync-status cfg-sync-status-warning";
+            bannerStatusEl.textContent = `No friends found here, but you have ${existingCount} synced. Click again to clear.`;
+            bannerSyncBtn.textContent = "Confirm Clear (0)";
+            return;
+          }
         }
         pendingEmptySyncConfirm = false;
 
-        statusLine.textContent = freshCloud
-          ? `Uploading ${collected.handles.length} friend handle(s)...`
-          : `Saving ${collected.handles.length} friend handle(s) locally...`;
+        bannerStatusEl.textContent = freshCloud
+          ? `Uploading ${collected.handles.length} handle(s)...`
+          : `Saving ${collected.handles.length} handle(s) on this device...`;
 
         const result = await browserApi.runtime.sendMessage({
           type: "SYNC_FRIENDS",
@@ -686,20 +1077,26 @@
           throw new Error((result && result.error) || "Sync failed.");
         }
 
-        const summary = `Synced ${result.count} friend(s) (+${result.addedCount}, -${result.removedCount})`;
-        statusLine.className = "cfg-sync-status cfg-sync-status-success";
-        statusLine.textContent = `${summary} (${result.mode === "cloud" ? "cloud" : "local"}).`;
-        showToast(`Synced ${result.count} Codeforces friend(s)!`, "success");
+        const summary = result.mode === "cloud"
+          ? `Synced ${result.count} friend(s) (+${result.addedCount}, -${result.removedCount}).`
+          : `Saved on this device: ${result.count} friend(s) (+${result.addedCount}, -${result.removedCount}).`;
+        bannerStatusEl.className = "cfg-sync-status cfg-sync-status-success";
+        bannerStatusEl.textContent = summary;
+        showToast(summary, "success");
+
+        if (collected.handles.length > 0) {
+          ensureRanksLoaded(collected.handles).catch(() => {});
+        }
       } catch (err) {
         pendingEmptySyncConfirm = false;
-        statusLine.className = "cfg-sync-status cfg-sync-status-error";
-        statusLine.textContent = err.message || "Could not sync friends.";
-        showToast(statusLine.textContent, "error");
+        bannerStatusEl.className = "cfg-sync-status cfg-sync-status-error";
+        bannerStatusEl.textContent = err.message || "Could not sync friends.";
+        showToast(bannerStatusEl.textContent, "error");
       } finally {
-        syncing = false;
-        syncBtn.disabled = false;
-        if (!pendingEmptySyncConfirm) {
-          syncBtn.textContent = "Sync Friends Now";
+        bannerSyncing = false;
+        bannerSyncBtn.disabled = false;
+        if (!pendingEmptySyncConfirm && !modeChangedNeedsReclick) {
+          bannerSyncBtn.textContent = "Sync Friends Now";
         }
       }
     });
@@ -709,21 +1106,19 @@
       {
         id: SYNC_BANNER_ID,
         className: "cfg-sync-banner",
-        attrs: { "aria-label": "Friend'sClub sync" },
+        attrs: {
+          "aria-label": "Friend'sClub sync",
+          "data-cfg-theme": currentEffectiveTheme,
+        },
       },
       [
         utils.createEl("div", { className: "cfg-sync-copy" }, [
-          utils.createEl("div", { className: "cfg-sync-title-row" }, [
-            utils.createEl("h3", { className: "cfg-sync-title", text: "Friend'sClub" }),
-            utils.createEl("span", { className: "cfg-mode-tag", text: modeLabel }),
-          ]),
-          utils.createEl("p", {
-            className: "cfg-sync-consent",
-            text: consentCopy,
-          }),
-          statusLine,
+          utils.createEl("h3", { className: "cfg-sync-title", text: "Friend'sClub" }),
+          bannerConsentMainEl,
+          bannerConsentSubEl,
+          bannerStatusEl,
         ]),
-        utils.createEl("div", { className: "cfg-sync-actions" }, [syncBtn]),
+        utils.createEl("div", { className: "cfg-sync-actions" }, [bannerSyncBtn]),
       ]
     );
 
@@ -731,6 +1126,11 @@
       anchor.prepend(banner);
     } else if (anchor.parentElement) {
       anchor.parentElement.insertBefore(banner, anchor);
+    }
+
+    // Populate rank cache for existing synced friends so the popup shows rank colors.
+    if (state && Array.isArray(state.friends) && state.friends.length > 0) {
+      ensureRanksLoaded(state.friends).catch(() => {});
     }
   }
 
@@ -744,22 +1144,35 @@
 
   if (!initialized) {
     initialized = true;
-    runForCurrentPage();
+    initTheme().then(() => {
+      runForCurrentPage();
+    });
 
     window.addEventListener("pageshow", (event) => {
       if (event.persisted) {
+        detectAndApplyTheme();
         runForCurrentPage();
       }
     });
 
     browserApi.storage.onChanged((changes) => {
+      if (changes.cfg_theme_mode) {
+        themeMode = utils.normalizeThemeMode(changes.cfg_theme_mode.newValue);
+        detectAndApplyTheme();
+      }
+      if (changes.cfg_rank_cache && changes.cfg_rank_cache.newValue) {
+        rankCache = changes.cfg_rank_cache.newValue;
+        refreshVisibleIncomingRanks();
+      }
       if (
         changes.cfg_session ||
         changes.cfg_local_friends ||
         changes.cfg_friends_cache ||
         changes.cfg_sync_meta
       ) {
-        if (utils.extractHandleFromUrl(window.location.href)) {
+        if (utils.isFriendsPageUrl(window.location.href)) {
+          refreshFriendsBanner();
+        } else if (utils.extractHandleFromUrl(window.location.href)) {
           initProfilePage();
         }
       }
