@@ -911,7 +911,7 @@
     }
   }
 
-  async function refreshFriendsBanner() {
+  async function refreshFriendsBanner(options = {}) {
     if (bannerSyncing || !document.getElementById(SYNC_BANNER_ID)) return;
     let state = null;
     try {
@@ -921,6 +921,9 @@
     }
     if (!state || !state.ok || bannerSyncing) return;
     applyFriendsBannerState(state, { preserveStatus: pendingEmptySyncConfirm });
+    if (options.loadRanks && Array.isArray(state.friends) && state.friends.length > 0) {
+      ensureRanksLoaded(state.friends).catch(() => {});
+    }
   }
 
   async function initFriendsPage() {
@@ -935,12 +938,27 @@
       document.getElementById("pageContent");
     if (!anchor) return;
 
-    let state = null;
-    try {
-      state = await browserApi.runtime.sendMessage({ type: "GET_STATE" });
-    } catch {
-      state = null;
+    // Render the banner immediately from local storage (no network wait) so the
+    // Sync button shows up right away even when the backend is cold-starting.
+    let initialState = null;
+    if (storage && typeof storage.getSession === "function") {
+      try {
+        const [cachedSession, cachedSyncMeta] = await Promise.all([
+          storage.getSession(),
+          typeof storage.getSyncMeta === "function" ? storage.getSyncMeta() : null,
+        ]);
+        initialState = {
+          mode: cachedSession ? "cloud" : "local",
+          session: cachedSession ? { handle: cachedSession.handle } : null,
+          syncMeta: cachedSyncMeta || null,
+        };
+      } catch {
+        initialState = null;
+      }
     }
+
+    // Re-check after awaiting storage so overlapping calls never insert two banners.
+    if (document.getElementById(SYNC_BANNER_ID)) return;
 
     bannerConsentMainEl = utils.createEl("p", {
       className: "cfg-sync-consent",
@@ -960,7 +978,7 @@
       text: "Sync Friends Now",
     });
 
-    applyFriendsBannerState(state);
+    applyFriendsBannerState(initialState);
 
     bannerSyncBtn.addEventListener("click", async () => {
       if (bannerSyncing) return;
@@ -973,7 +991,7 @@
 
       try {
         // Re-read fresh state right before syncing to avoid stale notice or account mismatch.
-        const freshState = await browserApi.runtime.sendMessage({ type: "GET_STATE" });
+        const freshState = await browserApi.runtime.sendMessage({ type: "GET_ACCOUNT" });
         if (!freshState || !freshState.ok) {
           throw new Error("Could not check your account right now. Please retry.");
         }
@@ -1040,19 +1058,22 @@
         }
 
         if (collected.handles.length === 0) {
+          // Only an empty result needs the server list, to avoid wiping it by mistake.
+          const full = await browserApi.runtime.sendMessage({ type: "GET_STATE", force: true });
           if (
-            freshState.sessionExpired ||
-            freshState.friendsWarning ||
-            !Array.isArray(freshState.friends)
+            !full ||
+            full.sessionExpired ||
+            full.friendsWarning ||
+            !Array.isArray(full.friends)
           ) {
             throw new Error(
-              freshState.sessionExpired
+              full && full.sessionExpired
                 ? "Sync cancelled: your session expired. Verify again before syncing an empty list."
                 : "Sync cancelled: could not confirm your existing friend list right now. Refusing to overwrite with an empty list."
             );
           }
 
-          const existingCount = freshState.friends.length;
+          const existingCount = full.friends.length;
           if (existingCount > 0 && !pendingEmptySyncConfirm) {
             pendingEmptySyncConfirm = true;
             bannerStatusEl.className = "cfg-sync-status cfg-sync-status-warning";
@@ -1128,10 +1149,8 @@
       anchor.parentElement.insertBefore(banner, anchor);
     }
 
-    // Populate rank cache for existing synced friends so the popup shows rank colors.
-    if (state && Array.isArray(state.friends) && state.friends.length > 0) {
-      ensureRanksLoaded(state.friends).catch(() => {});
-    }
+    // Refresh banner copy and warm rank cache in the background without blocking render.
+    refreshFriendsBanner({ loadRanks: true }).catch(() => {});
   }
 
   function runForCurrentPage() {
@@ -1179,3 +1198,4 @@
     });
   }
 })();
+

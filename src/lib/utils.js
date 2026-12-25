@@ -131,7 +131,7 @@
 
   // Single source of truth for the invite link shown in the "See who" panel.
   // Button and invite line stay hidden while this string is empty.
-  const STORE_URL = "";
+  const STORE_URL = "https://addons.mozilla.org/firefox/addon/friend-sclub/";
 
   const SYNC_CONSENT_MAIN =
     "Sync your friends. It's a club rule. Verified members you add can see that you added them.";

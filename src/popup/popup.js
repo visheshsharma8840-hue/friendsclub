@@ -38,6 +38,7 @@
     challengeCodeText: document.getElementById("challengeCodeText"),
     copyCodeBtn: document.getElementById("copyCodeBtn"),
     cfSettingsLink: document.getElementById("cfSettingsLink"),
+    verifyWaitNote: document.getElementById("verifyWaitNote"),
     finishVerifyBtn: document.getElementById("finishVerifyBtn"),
     cancelVerifyBtn: document.getElementById("cancelVerifyBtn"),
 
@@ -107,23 +108,72 @@
     }
   }
 
-  function startCountdown(expiresAt) {
+  const MAX_VERIFY_AUTO_RETRIES = 10;
+  const VERIFY_AUTO_RETRY_MS = 45000;
+  const VERIFY_WAIT_MESSAGE =
+    "Codeforces is as slow as your relationship, so sit back, relax, and drink some water for the next 2 minutes.";
+  let retryTimer = null;
+  let verifyAutoRetryCount = 0;
+  let lastVerifyChallengeCode = null;
+  let keepVerifySuccessAlert = false;
+  let pendingCheckAfter = null;
+  let verifyChecking = false;
+
+  function stopVerifyRetry() {
+    if (retryTimer) {
+      clearTimeout(retryTimer);
+      retryTimer = null;
+    }
+  }
+
+  function startCountdown(expiresAt, checkAfter) {
     stopCountdown();
     const target = typeof expiresAt === "number" ? expiresAt : Date.parse(expiresAt);
+    const readyAt = Number.isFinite(checkAfter) ? checkAfter : Date.parse(checkAfter);
+    pendingCheckAfter = Number.isFinite(readyAt) ? readyAt : null;
+
     if (!Number.isFinite(target) || Date.now() >= target) {
       els.countdownText.textContent = "Expired";
+      els.finishVerifyBtn.disabled = true;
+      els.finishVerifyBtn.textContent = "Check & Verify";
+      els.verifyWaitNote.classList.add("hidden");
       showAlert("Code expired. Request a new one.", "error", 0);
       return;
     }
+
     function tick() {
+      const now = Date.now();
       const text = utils.formatCountdown(target);
-      els.countdownText.textContent = text ? `Expires in ${text}` : "";
-      if (text === "00:00") {
+      if (text === "00:00" || now >= target) {
         stopCountdown();
+        els.countdownText.textContent = "Expired";
+        els.finishVerifyBtn.disabled = true;
+        els.finishVerifyBtn.textContent = "Check & Verify";
+        els.verifyWaitNote.classList.add("hidden");
         showAlert("Code expired. Request a new one.", "error", 0);
         loadState(false);
+        return;
+      }
+
+      if (pendingCheckAfter && now < pendingCheckAfter) {
+        const waitText = utils.formatCountdown(pendingCheckAfter);
+        els.countdownText.textContent = `Wait ${waitText}`;
+        els.finishVerifyBtn.disabled = true;
+        els.finishVerifyBtn.textContent = `Check & Verify (${waitText})`;
+        els.verifyWaitNote.textContent = VERIFY_WAIT_MESSAGE;
+        els.verifyWaitNote.classList.remove("hidden");
+        return;
+      }
+
+      pendingCheckAfter = null;
+      els.verifyWaitNote.classList.add("hidden");
+      els.countdownText.textContent = text ? `Expires in ${text}` : "";
+      if (!verifyChecking) {
+        els.finishVerifyBtn.disabled = false;
+        els.finishVerifyBtn.textContent = "Check & Verify";
       }
     }
+
     tick();
     countdownTimer = setInterval(tick, 1000);
   }
@@ -200,6 +250,7 @@
   }
 
   function renderState(nextState) {
+    stopVerifyRetry();
     state = nextState;
     stopCountdown();
 
@@ -233,6 +284,8 @@
     els.verifiedView.classList.add("hidden");
     els.verifyStartView.classList.add("hidden");
     els.verifyPendingView.classList.add("hidden");
+    els.verifyWaitNote.classList.add("hidden");
+    pendingCheckAfter = null;
     els.unavailableNotice.classList.add("hidden");
     els.verifiedAtLabel.textContent = "";
 
@@ -248,12 +301,19 @@
         }
       }
     } else if (state.pendingVerification) {
+      if (state.pendingVerification.code !== lastVerifyChallengeCode) {
+        lastVerifyChallengeCode = state.pendingVerification.code;
+        verifyAutoRetryCount = 0;
+      }
       els.statusBadge.textContent = "Pending";
       els.statusBadge.className = "status-text status-warn";
       els.verifyPendingView.classList.remove("hidden");
       els.pendingHandleText.textContent = state.pendingVerification.handle;
       els.challengeCodeText.textContent = state.pendingVerification.code;
-      startCountdown(state.pendingVerification.expiresAt);
+      startCountdown(
+        state.pendingVerification.expiresAt,
+        state.pendingVerification.checkAfter
+      );
     } else {
       els.statusBadge.textContent = state.cloudConfigured ? "Not verified" : "";
       els.statusBadge.className = state.cloudConfigured ? "status-text status-warn" : "status-text";
@@ -267,10 +327,12 @@
     }
 
     if (state.sessionExpired) {
+      keepVerifySuccessAlert = false;
       showAlert("Your session expired. Please verify again.", "error", 0);
-    } else if (state.friendsWarning) {
+    } else if (state.friendsWarning && !keepVerifySuccessAlert) {
       showAlert(`Could not refresh friends (${state.friendsWarning})`, "info", 5000);
     }
+    keepVerifySuccessAlert = false;
 
     renderFriends(state.friends || []);
   }
@@ -387,28 +449,67 @@
   els.finishVerifyBtn.addEventListener("click", async () => {
     clearAlert();
     if (!state || !state.pendingVerification) return;
+    if (pendingCheckAfter && Date.now() < pendingCheckAfter) return;
 
+    verifyChecking = true;
     els.finishVerifyBtn.disabled = true;
     els.finishVerifyBtn.textContent = "Checking...";
 
+    stopVerifyRetry();
     const res = await send("VERIFY_FINISH", {
       handle: state.pendingVerification.handle,
       code: state.pendingVerification.code,
     });
 
+    verifyChecking = false;
     els.finishVerifyBtn.disabled = false;
     els.finishVerifyBtn.textContent = "Check & Verify";
 
     if (!res.ok) {
+      if (/code not found yet/i.test(res.error || "")) {
+        const targetMs = Date.parse(state.pendingVerification.expiresAt);
+        const hasTimeLeft = !Number.isFinite(targetMs) || targetMs - Date.now() > VERIFY_AUTO_RETRY_MS;
+        if (verifyAutoRetryCount < MAX_VERIFY_AUTO_RETRIES && hasTimeLeft) {
+          verifyAutoRetryCount += 1;
+          showAlert(
+            `Codeforces hasn't shown your change yet. Keep this open and we'll check again (${verifyAutoRetryCount}/${MAX_VERIFY_AUTO_RETRIES}).`,
+            "info",
+            0
+          );
+          retryTimer = setTimeout(() => {
+            retryTimer = null;
+            if (state && state.pendingVerification && !els.finishVerifyBtn.disabled) {
+              els.finishVerifyBtn.click();
+            }
+          }, VERIFY_AUTO_RETRY_MS);
+          return;
+        }
+        showAlert(
+          "Codeforces still hasn't shown your code. Save it on Codeforces and click Check & Verify when ready.",
+          "error",
+          0
+        );
+        return;
+      }
       showAlert(res.error || "Verification failed. Try again.", "error", 7000);
       return;
     }
 
-    showAlert("Thanks for joining the club ❤️", "success", 7000);
+    verifyAutoRetryCount = 0;
+    lastVerifyChallengeCode = null;
+    keepVerifySuccessAlert = true;
+    showAlert(
+      "Thanks for joining the club ❤️ Please change your First Name or Organization back to your original value after verifying. 🙏",
+      "success",
+      0
+    );
     await loadState(true);
   });
 
   els.cancelVerifyBtn.addEventListener("click", async () => {
+    stopVerifyRetry();
+    verifyAutoRetryCount = 0;
+    lastVerifyChallengeCode = null;
     await send("VERIFY_CANCEL");
     clearAlert();
     await loadState(false);
@@ -460,5 +561,8 @@
     await loadState(true);
   });
 
+  window.addEventListener("pagehide", stopVerifyRetry);
+
   initThemeAndCache().then(() => loadState(false));
 })();
+

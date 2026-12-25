@@ -128,6 +128,9 @@ if (typeof importScripts === "function" && typeof globalThis.CFG_BROWSER === "un
                 handle: pendingVerification.handle,
                 code: pendingVerification.code,
                 expiresAt: pendingVerification.expiresAt,
+                checkAfter: Number.isFinite(pendingVerification.checkAfter)
+                  ? pendingVerification.checkAfter
+                  : null,
                 field: pendingVerification.field,
               }
             : null,
@@ -159,6 +162,9 @@ if (typeof importScripts === "function" && typeof globalThis.CFG_BROWSER === "un
             handle: pendingVerification.handle,
             code: pendingVerification.code,
             expiresAt: pendingVerification.expiresAt,
+            checkAfter: Number.isFinite(pendingVerification.checkAfter)
+              ? pendingVerification.checkAfter
+              : null,
             field: pendingVerification.field,
           }
         : null,
@@ -189,37 +195,34 @@ if (typeof importScripts === "function" && typeof globalThis.CFG_BROWSER === "un
     const cloudConfigured = config.isCloudConfigured();
     const mode = getMode(session);
 
+    // Read only local storage / cache here so "See who" renders immediately
+    // on profile pages without waiting for a live /my-friends network call.
     let friends = [];
-    let activeSession = session;
-
-    try {
-      const result = await getFriendsList(session);
-      friends = result.handles;
-    } catch (error) {
-      if (error && error.code === "UNAUTHORIZED") {
-        activeSession = null;
-        friends = await storage.getLocalFriends();
-      }
+    if (mode === "cloud" && session) {
+      const cached = await storage.getFriendsCache(session.handle);
+      friends = cached && Array.isArray(cached.handles) ? cached.handles : [];
+    } else {
+      friends = await storage.getLocalFriends();
     }
 
-    const isSelf = Boolean(activeSession && activeSession.handle === profileHandle);
+    const isSelf = Boolean(session && session.handle === profileHandle);
     const isFriend = friends.includes(profileHandle);
     // Cloud consent MUST come from a real Cloud Mode sync for this exact handle.
     // A local-only sync never grants consent to upload!
     const hasSyncedConsent = Boolean(
-      activeSession &&
+      session &&
       mode === "cloud" &&
       syncMeta &&
       syncMeta.cloudConsent === true &&
-      syncMeta.owner === activeSession.handle
+      syncMeta.owner === session.handle
     );
 
     return {
       ok: true,
-      mode: activeSession ? mode : "local",
+      mode: session ? mode : "local",
       cloudConfigured,
       profileHandle,
-      verifiedHandle: activeSession ? activeSession.handle : null,
+      verifiedHandle: session ? session.handle : null,
       isSelf,
       isFriend,
       hasSyncedConsent,
@@ -593,6 +596,7 @@ if (typeof importScripts === "function" && typeof globalThis.CFG_BROWSER === "un
         code: data.code,
         challengeSecret: data.challengeSecret,
         expiresAt: data.expiresAt,
+        checkAfter: Date.now() + 2 * 60 * 1000, // Wait 2 min for Codeforces API cache
         field: data.field || "organization or firstName",
       };
       await storage.setPendingVerification(pending);
@@ -602,6 +606,7 @@ if (typeof importScripts === "function" && typeof globalThis.CFG_BROWSER === "un
           handle: pending.handle,
           code: pending.code,
           expiresAt: pending.expiresAt,
+          checkAfter: pending.checkAfter,
           field: pending.field,
         },
       };
@@ -713,6 +718,16 @@ if (typeof importScripts === "function" && typeof globalThis.CFG_BROWSER === "un
     }
 
     switch (message.type) {
+      case "GET_ACCOUNT": {
+        // Local storage only, so the Sync button never waits on the server.
+        const session = await storage.getSession();
+        return {
+          ok: true,
+          mode: getMode(session),
+          session: session ? { handle: session.handle } : null,
+          syncMeta: await storage.getSyncMeta(),
+        };
+      }
       case "GET_STATE":
         return handleGetState(message);
       case "GET_PROFILE_STATE":
@@ -741,3 +756,4 @@ if (typeof importScripts === "function" && typeof globalThis.CFG_BROWSER === "un
     }
   });
 })();
+

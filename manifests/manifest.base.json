@@ -2,7 +2,7 @@
   "manifest_version": 3,
   "name": "Friend'sClub",
   "short_name": "Friend'sClub",
-  "version": "1.2.0",
+  "version": "1.2.2",
   "description": "Sync your Codeforces friends and see who added you on your own profile.",
   "icons": {
     "16": "icons/icon-16.png",
@@ -43,10 +43,11 @@
       "css": [
         "styles/content.css"
       ],
-      "run_at": "document_idle"
+      "run_at": "document_end"
     }
   ],
   "content_security_policy": {
     "extension_pages": "script-src 'self'; object-src 'self';"
   }
 }
+

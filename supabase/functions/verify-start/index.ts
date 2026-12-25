@@ -36,7 +36,7 @@ import {
   readJsonBody,
 } from "../_shared/validation.ts";
 
-const CHALLENGE_TTL_MS = 10 * 60 * 1000; // 10 minutes
+const CHALLENGE_TTL_MS = 20 * 60 * 1000; // 20 minutes
 
 Deno.serve(async (req: Request) => {
   const preflight = handlePreflight(req);
@@ -128,3 +128,4 @@ Deno.serve(async (req: Request) => {
     field: "organization or firstName",
   });
 });
+

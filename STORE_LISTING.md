@@ -18,7 +18,7 @@ Friend'sClub brings a private, owner-only friend graph to Codeforces while keepi
 - **Explicit `/friends` Sync (No Silent Scraping):** Click **Sync my CF Friends** in the popup to open `codeforces.com/friends`, review the clear one-line consent notice, and click **Sync Friends Now** to upload your friends list atomically (including paginated pages).
 - **"See who" Trigger on Your Own Profile:** Next to Codeforces' native `Friend of: N users`, click **See who** to toggle your private **People who added you** panel showing **`X of N identified through this extension`**.
 - **Owner-Only Privacy:** Other visitors never see your incoming list or the **See who** trigger. Even manual API spoofing fails because the server strictly derives the target handle from your verified Bearer token hash.
-- **Challenge-Response Verification:** Prove you own your Codeforces handle by temporarily placing a random, single-use, 10-minute code in your profile's Organization or First Name field. Verified via the official Codeforces Public API.
+- **Challenge-Response Verification:** Prove you own your Codeforces handle by temporarily placing a random, single-use, 20-minute code in your profile's Organization or First Name field. Verified via the official Codeforces Public API.
 - **Optional Star-Click Sync:** Only after you explicitly consent and sync at least once while verified, clicking Codeforces' native yellow star mirrors adds/removes automatically.
 - **Privacy & Security First:** Minimal permissions (`storage` only), SHA-256 hashed session tokens, `verified_at` enforcement, non-revoking `verify-start`, instant server-side revocation on logout, Row Level Security on PostgreSQL, atomic `sync_user_friends` RPC, and safe DOM rendering (`textContent` / `createEl` only).
 

@@ -270,9 +270,15 @@ test("background: verify flow binds challengeSecret, never leaks it in GET_STATE
   const started = await send({ type: "VERIFY_START", handle: "Alice" });
   assert.equal(started.ok, true);
   assert.equal("challengeSecret" in started.pending, false);
+  assert.ok(
+    started.pending.checkAfter > Date.now() + 100_000 &&
+      started.pending.checkAfter <= Date.now() + 125_000,
+    "checkAfter should be ~2 minutes after starting verification"
+  );
 
   const state = await send({ type: "GET_STATE" });
   assert.equal("challengeSecret" in state.pendingVerification, false);
+  assert.equal(state.pendingVerification.checkAfter, started.pending.checkAfter);
 
   const finished = await send({ type: "VERIFY_FINISH" });
   assert.equal(finished.ok, true);
@@ -592,7 +598,7 @@ test("UI copy, club rules, STORE_URL gating, and cloud consent text", async () =
     "Sync your friends. It's a club rule. Verified members you add can see that you added them."
   );
   assert.equal(state.consentSubText, "Your Codeforces friends list is uploaded.");
-  assert.equal(ctx.CFG_UTILS.STORE_URL, "");
+  assert.equal(ctx.CFG_UTILS.STORE_URL, "https://addons.mozilla.org/firefox/addon/friend-sclub/");
 
   const popupHtml = fs.readFileSync(path.join(ROOT, "src/popup/popup.html"), "utf8");
   const popupJs = fs.readFileSync(path.join(ROOT, "src/popup/popup.js"), "utf8");
@@ -623,6 +629,10 @@ test("UI copy, club rules, STORE_URL gating, and cloud consent text", async () =
   assert.ok(privacy.includes("codeforces.com/api/user.info"));
   assert.ok(privacy.includes("Sync your friends. It's a club rule. Verified members you add can see that you added them."));
   assert.ok(popupHtml.includes("Never paste a code someone else sends you."));
+  assert.ok(popupHtml.includes("You can change your First Name or Organization back after verifying. 🙏"));
+  assert.ok(popupHtml.includes("id=\"verifyWaitNote\""));
+  assert.ok(popupJs.includes("Please change your First Name or Organization back to your original value after verifying. 🙏"));
+  assert.ok(popupJs.includes("Codeforces is as slow as your relationship, so sit back, relax, and drink some water for the next 2 minutes."));
 });
 
 test("api.js: keeps timeout active while reading body and hides Supabase/config.js message", async () => {
@@ -1125,7 +1135,7 @@ test("real content.js: star click sends source/header & shows error toast on fai
       );
     },
     sendMessageImpl: async (msg) => {
-      if (msg.type === "GET_STATE") {
+      if (msg.type === "GET_STATE" || msg.type === "GET_ACCOUNT") {
         return { ok: true, mode: "cloud", session: { handle: "alice" }, friends: ["alpha"] };
       }
       if (msg.type === "SYNC_FRIENDS") {
@@ -1146,3 +1156,84 @@ test("real content.js: star click sends source/header & shows error toast on fai
   await new Promise((r) => setTimeout(r, 40));
   assert.ok(fetchedRankUrls.some((u) => u.includes("beta")), "Queued handle beta must be fetched after alpha finishes");
 });
+
+test("v1.2.1: /friends banner renders immediately while GET_STATE hangs, and GET_PROFILE_STATE skips network fetch", async () => {
+  // 1) GET_PROFILE_STATE in Cloud Mode must NOT call fetch() even with no friends cache
+  let fetchCalled = false;
+  const { send, storage } = loadExtensionContext({
+    supabaseUrl: "https://exampleproject.supabase.co",
+    anonKey: "sb_publishable_test",
+    mockFetch: async () => {
+      fetchCalled = true;
+      return new Response(JSON.stringify({ friends: ["bob"] }), { status: 200 });
+    },
+  });
+  await storage.set({
+    cfg_session: { handle: "alice", token: "cfg_" + "p".repeat(64), verifiedAt: new Date().toISOString() },
+  });
+  const profile = await send({ type: "GET_PROFILE_STATE", profileHandle: "alice" });
+  assert.equal(profile.ok, true);
+  assert.equal(profile.isSelf, true);
+  assert.equal(fetchCalled, false, "GET_PROFILE_STATE must not block on a live /my-friends network call");
+
+  // 2) /friends banner renders immediately even when GET_STATE never resolves
+  const slowHarness = loadRealContentScript({
+    url: "https://codeforces.com/friends",
+    initialStorage: {
+      cfg_session: { handle: "alice", token: "cfg_" + "s".repeat(64), verifiedAt: new Date().toISOString() },
+    },
+    makeDoc: ({ pageContent }) => {
+      const base = makeFakeCfDoc("alice", { hasTable: true, friendHandles: ["bob"] });
+      return {
+        getElementById: (id) => (id === "pageContent" ? pageContent : null),
+        querySelector: (s) => (s === "#pageContent .datatable" ? { parentElement: pageContent } : base.querySelector(s)),
+        querySelectorAll: (s) => base.querySelectorAll(s),
+      };
+    },
+    sendMessageImpl: () => new Promise(() => {}), // Never resolves (simulates cold start / timeout)
+  });
+
+  await new Promise((r) => setTimeout(r, 25));
+  const banner = slowHarness.elementsById.get("cfg-sync-banner-root");
+  assert.ok(banner, "Sync banner must render immediately without waiting for GET_STATE");
+  assert.match(banner.children[0].children[1].textContent, /Sync your friends\. It's a club rule/i);
+
+  // 3) GET_ACCOUNT reads local storage only and never exposes the session token
+  const acct = await send({ type: "GET_ACCOUNT" });
+  assert.equal(acct.ok, true);
+  assert.equal(acct.mode, "cloud");
+  assert.equal(acct.session.handle, "alice");
+  assert.equal("token" in acct.session, false, "GET_ACCOUNT must never expose session token");
+  assert.equal(fetchCalled, false, "GET_ACCOUNT must never trigger a network fetch");
+
+  // 4) Empty /friends sync when GET_STATE returns null must fail cleanly (no TypeError crash!)
+  const nullStateHarness = loadRealContentScript({
+    url: "https://codeforces.com/friends",
+    initialStorage: {
+      cfg_session: { handle: "alice", token: "cfg_" + "n".repeat(64), verifiedAt: new Date().toISOString() },
+    },
+    makeDoc: ({ pageContent }) => {
+      const base = makeFakeCfDoc("alice", { hasTable: true, friendHandles: [] });
+      return {
+        getElementById: (id) => (id === "pageContent" ? pageContent : null),
+        querySelector: (s) => (s === "#pageContent .datatable" ? { parentElement: pageContent } : base.querySelector(s)),
+        querySelectorAll: (s) => base.querySelectorAll(s),
+      };
+    },
+    sendMessageImpl: async (msg) => {
+      if (msg.type === "GET_ACCOUNT") {
+        return { ok: true, mode: "cloud", session: { handle: "alice" }, syncMeta: null };
+      }
+      if (msg.type === "GET_STATE") return null;
+      return { ok: true };
+    },
+  });
+  await new Promise((r) => setTimeout(r, 25));
+  const nullBanner = nullStateHarness.elementsById.get("cfg-sync-banner-root");
+  const nullBtn = nullBanner.children[1].children[0];
+  const nullStatus = nullBanner.children[0].children[3];
+  await nullBtn.trigger("click");
+  assert.match(nullStatus.textContent, /could not confirm your existing friend list/i);
+  assert.equal(nullStateHarness.sentMessages.some((m) => m.type === "SYNC_FRIENDS"), false);
+});
+
